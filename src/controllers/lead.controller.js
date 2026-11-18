@@ -1120,9 +1120,12 @@ export async function getReadyLeadsForOfficer(req, res) {
     // universities/courses), so having an existing one must not block
     // creating another for the same lead.
     const query = `
-      SELECT l.id, l.name, l.email, l.phone, l.preferred_country, l.status,
+      SELECT l.id, l.user_id, l.name, l.email, l.phone, l.preferred_country, l.status,
+             l.english_test_id, l.english_test_overall_score,
+             ett.name AS english_test_name,
              l.is_ready_for_application, l.assigned_processing_officer_id, l.created_at
       FROM leads l
+      LEFT JOIN config_values ett ON ett.id = l.english_test_id AND ett.type = 'english_test_type'
       WHERE l.is_deleted = 0 AND l.status = 'converted' AND l.is_ready_for_application = 1
         ${isAdmin ? "" : "AND l.assigned_processing_officer_id = ?"}
       ORDER BY l.created_at DESC

@@ -631,13 +631,6 @@ export const createApplication = async (req, res) => {
         .json({ success: false, message: "Student not found" });
     }
 
-    if (!lead.user_id) {
-      return res.status(400).json({
-        success: false,
-        message: "Student record does not have an associated user account.",
-      });
-    }
-
     if (
       consultancy_fee === undefined ||
       consultancy_fee === null ||
@@ -699,6 +692,53 @@ export const createApplication = async (req, res) => {
         success: false,
         message: "Course is required.",
       });
+    }
+
+    // Ready leads can reach the processing officer before entering Counseling.
+    // Ensure they have a student account when their first application is
+    // created, and send the same one-time password setup link used elsewhere.
+    if (!lead.user_id) {
+      if (!lead.email) {
+        return res.status(400).json({
+          success: false,
+          message: "A student email is required to create the student account.",
+        });
+      }
+
+      let student = await User.findOne({
+        where: { email: lead.email, role: "student" },
+      });
+      if (!student) {
+        student = await User.create({
+          name: lead.name,
+          email: lead.email,
+          password_hash: "PENDING_SETUP",
+          role: "student",
+          is_active: false,
+        });
+      }
+
+      await Lead.update({ user_id: student.id }, { where: { id: lead.id } });
+      lead.user_id = student.id;
+
+      if (student.password_hash === "PENDING_SETUP" && Number(student.is_active) === 0) {
+        try {
+          const setupToken = jwt.sign(
+            { id: student.id, email: student.email, role: "student", purpose: "setup" },
+            process.env.JWT_SECRET,
+            { expiresIn: "24h" },
+          );
+          await sendPasswordSetupEmail({
+            name: student.name || lead.name,
+            email: student.email,
+            setupLink: `${process.env.FRONTEND_URL}/setup-password?token=${setupToken}`,
+          });
+        } catch (emailError) {
+          // Account/application creation should still succeed if mail delivery
+          // is temporarily unavailable; the counsellor can resend the link.
+          console.error("Failed to send student password setup email:", emailError);
+        }
+      }
     }
 
     const application = await Application.create({

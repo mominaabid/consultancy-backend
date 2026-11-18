@@ -243,18 +243,38 @@ export async function verifySetupToken(req, res) {
         }
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        if (decoded.role !== "student" || decoded.purpose !== "setup") {
+            return res.status(400).json({
+                success: false,
+                valid: false,
+                message: "Invalid setup link"
+            });
+        }
+
         const user = await db.User.findByPk(decoded.id);
 
-        if (!user) {
+        // Student setup links are single-use. The sentinel is replaced with
+        // the password hash on first use, so old links stop validating.
+        if (!user || user.role !== "student" || user.password_hash !== "PENDING_SETUP" || Number(user.is_active) !== 0) {
             return res.status(404).json({
                 success: false,
-                message: "Invalid token"
+                valid: false,
+                message: "This setup link has already been used or is invalid."
             });
         }
 
         res.json({
             success: true,
-            data: { valid: true, user }
+            // SetupPassword reads `valid` and `user` from the response root.
+            // Keep this shape consistent with the counsellor and officer
+            // verification endpoints so a valid student token is accepted.
+            valid: true,
+            user: {
+                id: user.id,
+                name: user.name,
+                email: user.email,
+                role: user.role
+            }
         });
 
     } catch (error) {
@@ -284,13 +304,29 @@ export async function setupPassword(req, res) {
         }
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        if (decoded.role !== "student" || decoded.purpose !== "setup") {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid setup link"
+            });
+        }
+
         const salt = await bcrypt.genSalt(10);
         const hashedPassword = await bcrypt.hash(password, salt);
 
-        await db.User.update(
+        // Conditional update makes consumption atomic: concurrent requests
+        // using the same link can only set the password once.
+        const updated = await db.User.update(
             { password_hash: hashedPassword, is_active: 1 },
-            { where: { id: decoded.id } }
+            { where: { id: decoded.id, role: "student", password_hash: "PENDING_SETUP", is_active: 0 } }
         );
+
+        if (updated === 0) {
+            return res.status(400).json({
+                success: false,
+                message: "This setup link has already been used or is invalid."
+            });
+        }
 
         res.json({
             success: true,
