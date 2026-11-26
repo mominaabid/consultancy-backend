@@ -8,6 +8,7 @@ import rawDb from "../../config/db.js";
 import sseManager from "../../utils/sseManager.js";
 import {
   sendApplicationSubmittedEmail,
+  sendApplicationInProgressEmail,
   sendOfferReceivedEmail,
   sendFeeSubmittedEmail,
   sendVisaFiledEmail,
@@ -23,6 +24,7 @@ import {
   APPLICATION_STATUS_DISPLAY_MAP,
 } from "../../constants/applicationStatus.js";
 import { sendApplicationAssignmentEmail } from "../../services/processingOfficerEmail.service.js";
+import { findOrCreateStudentAccount } from "../../services/studentAccount.service.js";
 
 const { Application, Lead, User, Document, AccountTransaction } = db;
 import { storeNotification } from "../../utils/notificationHelper.js";
@@ -36,26 +38,32 @@ const formatCurrency = (amount) => {
 };
 
 async function getStudentAndAppDetails(applicationId) {
-  const application = await Application.findByPk(applicationId, {
-    include: [
-      {
-        model: User,
-        as: "user",
-        attributes: ["id", "name"],
-      },
-    ],
-  });
-  if (!application) {
+  // Application is backed by the project's lightweight BaseModel, which does
+  // not hydrate Sequelize associations. Resolve the user directly and fall
+  // back to the linked lead for older applications with a null user_id.
+  const [rows] = await rawDb.query(
+    `SELECT a.id AS application_id,
+            COALESCE(application_user.id, lead_user.id) AS user_id,
+            COALESCE(application_user.name, lead_user.name, l.name, 'Student') AS student_name
+     FROM applications a
+     LEFT JOIN leads l ON l.id = a.lead_id AND l.is_deleted = 0
+     LEFT JOIN users application_user ON application_user.id = a.user_id AND application_user.is_deleted = 0
+     LEFT JOIN users lead_user ON lead_user.id = l.user_id AND lead_user.is_deleted = 0
+     WHERE a.id = ? AND a.is_deleted = 0
+     LIMIT 1`,
+    [applicationId]
+  );
+  const details = rows?.[0];
+  if (!details) {
     throw new Error(`Application with id ${applicationId} not found`);
   }
-  const student = application.user;
-  if (!student || !student.id) {
+  if (!details.user_id) {
     throw new Error(`No associated user for application ${applicationId}`);
   }
   return {
-    studentName: student.name || "Student",
-    appReference: application.id.toString(),
-    userId: student.id,
+    studentName: details.student_name || "Student",
+    appReference: details.application_id.toString(),
+    userId: details.user_id,
   };
 }
 
@@ -160,6 +168,9 @@ const universityRow = await db.University.findByPk(application.university_id, {
    
 
     switch (newStatus) {
+      case "application in progress":
+        await sendApplicationInProgressEmail({ name, email, university, course, applicationId: appId });
+        break;
       case "application submitted":
         await sendApplicationSubmittedEmail({ name, email, university, course, applicationId: appId });
         break;
@@ -562,18 +573,7 @@ export const createApplication = async (req, res) => {
         });
       }
 
-      let student = await User.findOne({
-        where: { email: new_student.email, role: "student" },
-      });
-      if (!student) {
-        student = await User.create({
-          name: new_student.name,
-          email: new_student.email,
-          password_hash: "PENDING_SETUP",
-          role: "student",
-          is_active: false,
-        });
-      }
+      const { student } = await findOrCreateStudentAccount({ name: new_student.name, email: new_student.email });
 
       const created = await Lead.create({
         name: new_student.name,
@@ -598,7 +598,7 @@ export const createApplication = async (req, res) => {
         performedByName: req.user.name,
       });
 
-      try {
+      if (student.password_hash === "PENDING_SETUP" && Number(student.is_active) === 0) try {
         // JWT, not a random token — matches what /setup-password's verify
         // endpoint (verifySetupToken/setupPassword in auth.controller.js)
         // actually checks via jwt.verify(). A random hex string always
@@ -705,18 +705,7 @@ export const createApplication = async (req, res) => {
         });
       }
 
-      let student = await User.findOne({
-        where: { email: lead.email, role: "student" },
-      });
-      if (!student) {
-        student = await User.create({
-          name: lead.name,
-          email: lead.email,
-          password_hash: "PENDING_SETUP",
-          role: "student",
-          is_active: false,
-        });
-      }
+      const { student } = await findOrCreateStudentAccount({ name: lead.name, email: lead.email });
 
       await Lead.update({ user_id: student.id }, { where: { id: lead.id } });
       lead.user_id = student.id;
@@ -749,7 +738,7 @@ export const createApplication = async (req, res) => {
       university_id: parseInt(req.body.university_id),
       course_id: resolvedCourseId,
       deadline: applicationData.deadline || null,
-      status: applicationData.status || "application submitted",
+      status: "application in progress",
       counsellor_notes: applicationData.counsellor_notes || null,
       consultancy_fee: feeNum,
       processing_officer_id: creatingOfficerId,
@@ -841,7 +830,7 @@ const universityRow = await db.University.findByPk(application.university_id, {
       }
     })();
 
-    await sendStatusUpdateEmail(application, "application submitted");
+    await sendStatusUpdateEmail(application, application.status);
 
     await logApplicationActivity({
       applicationId: application.id,
@@ -914,7 +903,7 @@ const universityRow = await db.University.findByPk(application.university_id, {
   } catch (error) {
     console.error("❌ Error creating application:", error);
     if (!res.headersSent) {
-      res.status(500).json({
+      res.status(error.statusCode || 500).json({
         success: false,
         message: error.message || "Failed to create application",
       });
@@ -1009,6 +998,13 @@ export const updateApplication = async (req, res) => {
     }
 
     const oldStatus = application.status;
+
+    if (oldStatus === "application in progress" && status === "application submitted") {
+      return res.status(400).json({
+        success: false,
+        message: "Use Submit Application and include a submission note.",
+      });
+    }
 
     // Build a per-field diff (same convention as updateLead) so the log shows
     // what actually changed — not just a status transition that may not have
@@ -1266,6 +1262,114 @@ export const assignApplicationOfficer = async (req, res) => {
 // ──────────────────────────────────────────────────────────────────────────────
 // ADD APPLICATION NOTE — independent of status, multiple notes allowed
 // ──────────────────────────────────────────────────────────────────────────────
+export const submitApplication = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const note = String(req.body?.note || "").trim();
+    if (!note) {
+      return res.status(400).json({ success: false, message: "A submission note is required." });
+    }
+
+    const [appRows] = await rawDb.query(
+      "SELECT * FROM applications WHERE id = ? AND is_deleted = 0 LIMIT 1",
+      [id],
+    );
+    const application = appRows?.[0];
+    if (!application) {
+      return res.status(404).json({ success: false, message: "Application not found." });
+    }
+
+    if (req.user.role !== "admin") {
+      if (req.user.role !== "processing_officer") {
+        return res.status(403).json({ success: false, message: "Only an admin or assigned processing officer can submit this application." });
+      }
+      const [officerRows] = await rawDb.query(
+        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [req.user.id],
+      );
+      if (!officerRows?.[0]?.id || Number(application.processing_officer_id) !== Number(officerRows[0].id)) {
+        return res.status(403).json({ success: false, message: "This application is not assigned to you." });
+      }
+    }
+
+    if (application.status !== "application in progress") {
+      return res.status(400).json({
+        success: false,
+        message: `Only applications in progress can be submitted. Current status: ${application.status}.`,
+      });
+    }
+
+    const submissionNote = `Submission note: ${note}`;
+    const savedNotes = [application.counsellor_notes?.trim(), submissionNote]
+      .filter(Boolean)
+      .join("\n\n");
+    await rawDb.query(
+      `UPDATE applications
+       SET status = 'application submitted',
+           counsellor_notes = ?,
+           application_submitted_date = NOW(),
+           updated_at = NOW()
+       WHERE id = ? AND is_deleted = 0`,
+      [savedNotes, id],
+    );
+
+    const updatedApplication = await Application.findByPk(id);
+    await sendStatusUpdateEmail(updatedApplication, "application submitted", application.status);
+
+    const student = await User.findByPk(application.user_id, {
+      attributes: ["id", "name"],
+    });
+    if (student?.id) {
+      const message = `Your application #${id} has been submitted. ${note}`;
+      await storeNotification(student.id, "status_change", message, {
+        applicationId: Number(id),
+        oldStatus: application.status,
+        newStatus: "application submitted",
+        submissionNote: note,
+      });
+      sseManager.sendToUser(student.id, {
+        type: "status_change",
+        applicationId: Number(id),
+        oldStatus: application.status,
+        newStatus: "application submitted",
+        message,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    await logApplicationActivity({
+      applicationId: Number(id),
+      studentId: application.user_id,
+      actionType: "application_submitted",
+      fromValue: application.status,
+      toValue: "application submitted",
+      note,
+      performedBy: req.user.id,
+      performedByRole: req.user.role,
+      performedByName: req.user.name,
+    });
+
+    await notifyLeadCounsellorOfApplicationEvent(Number(id), req.user, {
+      type: "application_submitted",
+      message: `Application #${id} was submitted by ${req.user.name || "the processing team"}.`,
+    });
+    await notifyAllAdmins(req.user, {
+      type: "application_submitted",
+      message: `Application #${id} was submitted by ${req.user.name || "the processing team"}.`,
+      applicationId: Number(id),
+    });
+
+    return res.json({
+      success: true,
+      message: "Application submitted and student notified.",
+      application: updatedApplication,
+    });
+  } catch (error) {
+    console.error("Submit application error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 export const addApplicationNote = async (req, res) => {
   try {
     const { id } = req.params;
@@ -1527,6 +1631,13 @@ export const updateApplicationStatusAsCounsellor = async (req, res) => {
     const universityName = universityRow?.name || "N/A";
     const finalCourseName = courseNameResolved || "N/A";
     const oldStatus = application.status;
+
+    if (oldStatus === "application in progress" && status === "application submitted") {
+      return res.status(400).json({
+        success: false,
+        message: "Use Submit Application and include a submission note.",
+      });
+    }
 
     const updateData = {
       status: status,

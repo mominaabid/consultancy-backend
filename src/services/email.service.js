@@ -2,6 +2,26 @@ import { Resend } from 'resend';
 
 const resend = new Resend(process.env.RESEND_API_KEY);
 const FROM_EMAIL = process.env.RESEND_FROM_EMAIL || 'onboarding@resend.dev';
+
+export async function sendPasswordResetEmail({ name, email, resetLink }) {
+  const { data, error } = await resend.emails.send({
+    from: `"Educatia" <${FROM_EMAIL}>`,
+    to: email,
+    subject: "Reset your Educatia password",
+    html: `
+      <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:#172554">
+        <h2 style="color:#0d9488">Reset your password</h2>
+        <p>Hello ${name || "there"},</p>
+        <p>We received a request to reset the password for your Educatia account. Use the button below to choose a new password.</p>
+        <p style="margin:28px 0"><a href="${resetLink}" style="display:inline-block;background:#0d9488;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700">Reset password</a></p>
+        <p style="color:#64748b;font-size:13px">This link expires in 20 minutes and can be used once. If you did not request this, you can ignore this email.</p>
+      </div>
+    `,
+  });
+  if (error) throw error;
+  return data;
+}
+
 export async function sendCounsellorPasswordSetupEmail({
   name,
   email,
@@ -237,6 +257,43 @@ export async function sendLeadConfirmationEmail({ to, name, reference }) {
     return data;
   } catch (error) {
     console.error("❌ Failed to send lead confirmation email:", error);
+    throw error;
+  }
+}
+
+export async function sendApplicationInProgressEmail({
+  name,
+  email,
+  university,
+  course,
+  applicationId,
+}) {
+  try {
+    const { data, error } = await resend.emails.send({
+      from: `"Educatia Admissions" <${FROM_EMAIL}>`,
+      to: email,
+      subject: `Application created — ${university}`,
+      html: `
+        <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
+          <div style="background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%); padding: 28px 20px; text-align: center;">
+            <h1 style="color: white; margin: 0;">Your application is in progress</h1>
+          </div>
+          <div style="padding: 28px; background: white; color: #4b5563; line-height: 1.6;">
+            <p>Hello ${name || "Student"},</p>
+            <p>We created your application for <strong>${course || "your course"}</strong> at <strong>${university || "your university"}</strong>. Our team is preparing it for submission.</p>
+            <p><strong>Application ID:</strong> #${applicationId}</p>
+            <p>We’ll email you when your application is submitted.</p>
+            <p style="text-align:center; margin:28px 0;">
+              <a href="${process.env.FRONTEND_URL}/student/application" style="display:inline-block; background:#0d9488; color:#fff; padding:12px 28px; border-radius:8px; text-decoration:none; font-weight:600;">Track Application</a>
+            </p>
+          </div>
+        </div>
+      `,
+    });
+    if (error) throw error;
+    return data;
+  } catch (error) {
+    console.error("Failed to send application in-progress email:", error);
     throw error;
   }
 }

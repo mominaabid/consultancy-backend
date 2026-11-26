@@ -14,6 +14,7 @@ import { sendLeadAssignmentEmail } from "../services/counsellorEmail.service.js"
 import Conversation from "../models/mongo/Conversation.js";
 import sseManager from "../utils/sseManager.js";
 import { storeNotification } from "../utils/notificationHelper.js";
+import { assertStudentEmailAvailable, findOrCreateStudentAccount } from "../services/studentAccount.service.js";
 
 const { Lead, User, LeadEducation } = db;
 
@@ -212,18 +213,7 @@ async function handleFirstCounselingEntry(lead, actor) {
     return;
   }
 
-  let student = await User.findOne({
-    where: { email: lead.email, role: "student" },
-  });
-  if (!student) {
-    student = await User.create({
-      name: lead.name,
-      email: lead.email,
-      password_hash: "PENDING_SETUP",
-      role: "student",
-      is_active: false,
-    });
-  }
+  const { student } = await findOrCreateStudentAccount({ name: lead.name, email: lead.email });
 
   if (!lead.user_id || lead.user_id !== student.id) {
     await Lead.update({ user_id: student.id }, { where: { id: lead.id } });
@@ -236,18 +226,15 @@ async function handleFirstCounselingEntry(lead, actor) {
   // valid JWT at all, so it failed jwt.verify() and reported "Invalid or
   // expired token" on the very first click, every time — not an actual
   // expiry, a token-format mismatch.
-  const token = jwt.sign(
-    { id: student.id, email: student.email, role: "student", purpose: "setup" },
-    process.env.JWT_SECRET,
-    { expiresIn: "24h" },
-  );
-
-  const setupLink = `${process.env.FRONTEND_URL}/setup-password?token=${token}`;
-  await sendPasswordSetupEmail({
-    name: lead.name,
-    email: lead.email,
-    setupLink,
-  });
+  if (student.password_hash === "PENDING_SETUP" && Number(student.is_active) === 0) {
+    const token = jwt.sign(
+      { id: student.id, email: student.email, role: "student", purpose: "setup" },
+      process.env.JWT_SECRET,
+      { expiresIn: "24h" },
+    );
+    const setupLink = `${process.env.FRONTEND_URL}/setup-password?token=${token}`;
+    await sendPasswordSetupEmail({ name: lead.name, email: lead.email, setupLink });
+  }
 
   await Lead.update({ has_entered_counseling: true }, { where: { id: lead.id } });
 
@@ -316,6 +303,8 @@ export async function createLead(req, res) {
 
     if (data.email) {
       data.email = data.email.trim().toLowerCase();
+
+      if (data.status === "counseling") await assertStudentEmailAvailable(data.email);
 
       const existingLead = await Lead.findOne({
         where: {
@@ -483,7 +472,7 @@ export async function createLead(req, res) {
     res.status(201).json(lead);
   } catch (error) {
     console.error("❌ Error creating lead:", error);
-    res.status(500).json({ message: error.message });
+    res.status(error.statusCode || 500).json({ message: error.message });
   }
 }
 
@@ -1164,6 +1153,11 @@ export async function updateStage(req, res) {
       });
     }
 
+    // Check the global unique email key before moving the lead. The User
+    // model normally filters soft-deleted rows, while MySQL's unique index
+    // does not, which otherwise surfaced as ER_DUP_ENTRY during account setup.
+    if (status === "counseling" && lead.email) await assertStudentEmailAvailable(lead.email);
+
     const updateData = { status };
     if (status === "lost") {
       updateData.lost_reason_id = lost_reason_id;
@@ -1254,7 +1248,7 @@ export async function updateStage(req, res) {
     });
   } catch (error) {
     console.error("Stage update error:", error);
-    res.status(500).json({ 
+    res.status(error.statusCode || 500).json({ 
       success: false,
       message: error.message 
     });

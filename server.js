@@ -17,6 +17,7 @@ import { connectMongo } from "./src/config/mongo.js";
 import db from "./src/config/db.js";
 import routes from "./src/routes/index.js";
 import staffSocketManager from "./src/services/socket.service.js";
+import { checkChatbotStartup } from "./src/services/chatbot.service.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -69,6 +70,7 @@ async function start() {
 
     // ✅ Test MySQL connection (mysql2/promise)
     await db.query('SELECT 1');
+    await checkChatbotStartup();
 
     server.listen(PORT, () => {
       console.log(`🚀 Server running on port ${PORT}`);

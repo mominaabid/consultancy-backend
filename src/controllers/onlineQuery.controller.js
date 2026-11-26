@@ -83,7 +83,7 @@ function validateQueryPayload(body) {
   if (!trimmedName) errors.push("Full name is required.");
   else if (trimmedName.length < 3 || trimmedName.length > 50)
     errors.push("Name must be 3–50 characters long.");
-  else if (!/^[A-Za-z\s]+$/.test(trimmedName))
+  else if (!/^[\p{L}\s]+$/u.test(trimmedName))
     errors.push("Name must contain only letters and spaces.");
 
   const trimmedEmail = String(email || "").trim().toLowerCase();
@@ -202,7 +202,47 @@ export async function createOnlineQuery(req, res) {
       source,
       page_url,
       website,         // honeypot — sirf bots isay bharte hain
+      country_id,
     } = req.body || {};
+
+    let preferredCountryId = null;
+    let preferredCountryName = null;
+    if (country_id !== undefined && country_id !== null && country_id !== "") {
+      const parsedCountryId = Number(country_id);
+      if (!Number.isInteger(parsedCountryId) || parsedCountryId < 1) {
+        return res.status(400).json({ success: false, message: "Please select a valid destination country." });
+      }
+      const [[activeCountry]] = await rawDb.query(
+        "SELECT id, name FROM countries WHERE id = ? AND is_active = 1 AND is_deleted = 0 LIMIT 1",
+        [parsedCountryId]
+      );
+      if (!activeCountry) return res.status(400).json({ success: false, message: "That destination is no longer available. Please choose an active country." });
+      preferredCountryId = activeCountry.id;
+      preferredCountryName = activeCountry.name;
+    }
+
+    const requestSource = source && String(source).trim() ? String(source).trim() : "Website";
+    const requestMessage = message && String(message).trim() ? String(message).trim() : null;
+
+    // Chatbot form retries (including a refresh after a lost response) should
+    // return the original enquiry instead of creating a duplicate review item.
+    if (requestSource.toLowerCase() === "chatbot") {
+      const [[existing]] = await rawDb.query(
+        `SELECT id, name FROM online_queries
+          WHERE is_deleted = 0 AND source = 'Chatbot' AND email = ? AND phone = ?
+            AND message <=> ? AND created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR)
+          ORDER BY id DESC LIMIT 1`,
+        [clean.email, clean.phone, requestMessage]
+      );
+      if (existing) {
+        return res.status(200).json({
+          success: true,
+          duplicate: true,
+          message: "We already received this application enquiry. Our team will contact you soon.",
+          query: { id: existing.id, name: existing.name, reference: `EDU-Q-${existing.id}` },
+        });
+      }
+    }
 
     // ── Extra anti-spam: same email + same IP se 24h me max 3 queries ──
     try {
@@ -231,10 +271,11 @@ export async function createOnlineQuery(req, res) {
       phone: clean.phone,
       city: city && String(city).trim() ? String(city).trim() : null,
       preferred_country:
-        country && String(country).trim() ? String(country).trim() : null,
+        preferredCountryName || (country && String(country).trim() ? String(country).trim() : null),
+      preferred_country_id: preferredCountryId,
       course: course && String(course).trim() ? String(course).trim() : null,
-      message: message && String(message).trim() ? String(message).trim() : null,
-      english_test: clean.hasEnglishTest ? clean.englishTestName : null,
+      message: requestMessage,
+      english_test: clean.englishTestName || null,
       english_test_score: clean.hasEnglishTest ? clean.englishScoreValue : null,
       last_degree: firstDegree ? String(firstDegree.degree).trim() : null,
       degree_year: firstDegree ? Number(firstDegree.year_awarded) : null,
@@ -244,7 +285,7 @@ export async function createOnlineQuery(req, res) {
       degree_university: firstDegree?.board_university
         ? String(firstDegree.board_university).trim()
         : null,
-      source: source && String(source).trim() ? String(source).trim() : "Website",
+      source: requestSource,
       page_url: page_url ? String(page_url).slice(0, 255) : null,
       ip_address: ip.slice(0, 45),
       // Honeypot bhara hua hai → chupke se spam mark kar do, visitor ko normal
@@ -252,7 +293,23 @@ export async function createOnlineQuery(req, res) {
       status: website ? "spam" : "new",
     };
 
-    const query = await OnlineQuery.create(data);
+    let query;
+    try {
+      query = await OnlineQuery.create(data);
+    } catch (error) {
+      // Keep the public enquiry endpoint compatible with databases that have
+      // not yet run the additive preferred_country_id migration. The selected
+      // country name is still saved; the ID is saved on later submissions once
+      // the additive migration has been applied.
+      if (error?.code === "ER_BAD_FIELD_ERROR" && /preferred_country_id/i.test(error.message || "")) {
+        const legacyData = { ...data };
+        delete legacyData.preferred_country_id;
+        query = await OnlineQuery.create(legacyData);
+        console.warn("online_queries.preferred_country_id is missing; saved the country name only. Run online_queries_migration.sql to retain destination IDs.");
+      } else {
+        throw error;
+      }
+    }
 
     // Pehle se lead mojood hai? Visitor ko block nahi karte — bas bata dete hain.
     const match = await findMatchingLead(clean.email, clean.phone);
@@ -655,7 +712,7 @@ export async function convertQueryToLead(req, res) {
         fills.preferred_country = query.preferred_country;
       if (!existing.home_address && query.city) fills.home_address = query.city;
 
-      if (!existing.english_test_id && query.english_test) {
+      if (!existing.english_test_id && query.english_test && !/not\s*yet/i.test(query.english_test)) {
         const testId = await resolveConfigId("english_test_type", query.english_test);
         if (testId) {
           fills.english_test_id = testId;

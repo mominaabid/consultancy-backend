@@ -9,6 +9,7 @@ import {
   deleteApplication,
   getLeadEducation,
   addApplicationNote,
+  submitApplication,
 } from "../../controllers/counsellor/application.controller.js";
 import { getApplicationLogs } from "../../controllers/activityLog.controller.js";
 import auth from "../../middleware/auth.middleware.js";
@@ -25,6 +26,7 @@ router.put("/applications/:applicationId/status", updateApplicationStatusAsCouns
 router.get("/applications/stats", getApplicationStats);
 router.get("/leads/:leadId", getLeadEducation);
 router.post("/applications", createApplication);
+router.put("/applications/:id/submit", submitApplication);
 router.put("/applications/:id", updateApplication);
 router.delete("/applications/:id", deleteApplication);
 router.get("/applications/:id/logs", getApplicationLogs);

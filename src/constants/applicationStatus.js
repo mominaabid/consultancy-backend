@@ -2,6 +2,7 @@
 // Old pipeline (inquiry/evaluation/offer letter received.../reject) was retired —
 // see lead_application_status_sync_migration.sql and the Phase 3 status migration.
 export const APPLICATION_STATUSES = [
+  "application in progress",
   "application submitted",
   "offer letter",
   "fee submitted",
@@ -20,6 +21,7 @@ export const APPLICATION_STATUS_DATE_MAP = {
 };
 
 export const APPLICATION_STATUS_DISPLAY_MAP = {
+  "application in progress": "Application in Progress",
   "application submitted": "Application Submitted",
   "offer letter": "Offer Letter",
   "fee submitted": "Fee Submitted",

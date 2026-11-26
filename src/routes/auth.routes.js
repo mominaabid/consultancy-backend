@@ -11,12 +11,18 @@ import {
     processingOfficerLogin,
     verifyProcessingOfficerSetupToken,
     setupProcessingOfficerPassword,
+    requestPasswordReset,
+    verifyPasswordResetToken,
+    resetPassword,
 } from "../controllers/auth.controller.js";
 import auth from "../middleware/auth.middleware.js";
 
 const router = Router();
 
 router.post("/login", login);
+router.post("/forgot-password", requestPasswordReset);
+router.get("/verify-password-reset-token", verifyPasswordResetToken);
+router.post("/reset-password", resetPassword);
 router.get("/me", auth, getMe);
 router.get("/verify-setup-token", verifySetupToken);
 router.post("/setup-password", setupPassword);

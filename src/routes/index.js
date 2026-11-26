@@ -25,6 +25,7 @@ import adminProfileRoutes from "./admin/adminProfile.routes.js";
 import notificationRoutes from "./notification.routes.js";
 import accountRoutes from "./admin/account.routes.js";
 import configRoutes from "./config.routes.js";
+import chatbotRoutes from "./chatbot.routes.js";
 // src/routes/index.js - ADD THESE IMPORTS
 import countryRoutes from "./country.routes.js";
 import cityRoutes from "./city.routes.js";
@@ -47,6 +48,7 @@ router.use("/universities", universityRoutes);
 router.use("/config", configRoutes); 
 router.use("/auth", authRoutes);
 router.use("/chat", chatRoutes);
+router.use("/chatbot", chatbotRoutes);
 router.use("/sse", sseRoutes);
 
 // --- 2. Student Routes ---

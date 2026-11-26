@@ -16,6 +16,19 @@ const UPLOADS_DIR = getUploadsDir();
 const DOCUMENTS_DIR = path.join(UPLOADS_DIR, "documents");
 const PAYMENTS_DIR = path.join(UPLOADS_DIR, "payments");
 
+const getPublicBaseUrl = () => {
+  const configuredFileBase = process.env.FILE_BASE_URL?.trim();
+  if (configuredFileBase) return configuredFileBase.replace(/\/+$/, "");
+
+  if (process.env.NODE_ENV === "production") {
+    return (process.env.BASE_URL || "https://backend.educatia.pk").replace(/\/+$/, "");
+  }
+
+  // BASE_URL was previously used here, but in this project it may be left at
+  // 3001 while the API server actually runs on PORT=3002.
+  return `http://localhost:${Number(process.env.PORT) || 3001}`;
+};
+
 const ensureDirectories = () => {
   [DOCUMENTS_DIR, PAYMENTS_DIR].forEach((dir) => {
     if (!fs.existsSync(dir)) {
@@ -62,15 +75,7 @@ export const uploadFile = async (file, studentId, docType) => {
     // Supports both memoryStorage (buffer) and diskStorage (path) multer modes
     writeUploadedFile(file, filepath);
 
-    const baseUrl =
-      process.env.BASE_URL ||
-      `${
-        process.env.NODE_ENV === "production"
-          ? "https://backend.educatia.pk"
-          : "http://localhost:3001"
-      }`;
-
-    const fileUrl = `${baseUrl}/uploads/documents/${filename}`;
+    const fileUrl = `${getPublicBaseUrl()}/uploads/documents/${filename}`;
 
     return {
       fileUrl,
@@ -98,15 +103,7 @@ export const uploadPaymentProof = async (file, userId, paymentId) => {
     // Supports both memoryStorage (buffer) and diskStorage (path) multer modes
     writeUploadedFile(file, filepath);
 
-    const baseUrl =
-      process.env.BASE_URL ||
-      `${
-        process.env.NODE_ENV === "production"
-          ? "https://consultancy-backend-av89.vercel.app"
-          : "http://localhost:3001"
-      }`;
-
-    const fileUrl = `${baseUrl}/uploads/payments/${filename}`;
+    const fileUrl = `${getPublicBaseUrl()}/uploads/payments/${filename}`;
 
     return {
       fileUrl,

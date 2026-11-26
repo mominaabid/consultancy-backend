@@ -679,15 +679,15 @@ export async function getMyDocuments(req, res) {
         d.updated_at
       FROM student_documents d
       LEFT JOIN config_values dcv ON d.doc_value = dcv.id
-      WHERE d.student_id = ? AND d.is_deleted = 0
-      ${application_id ? "AND d.application_id = ?" : ""}
+      WHERE d.is_deleted = 0
+      ${application_id ? "AND d.application_id = ?" : "AND d.student_id = ?"}
       ORDER BY d.created_at DESC
     `;
 
-    const params = [lead.id];
-    if (application_id) {
-      params.push(parseInt(application_id));
-    }
+    // Once ownership has been verified above, application_id is the reliable
+    // scope for its documents. This also handles older applications linked by
+    // user_id where the student's current lead row differs from application.lead_id.
+    const params = [application_id ? parseInt(application_id) : lead.id];
 
     const [rows] = await rawDb.query(query, params);
 

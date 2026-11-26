@@ -95,6 +95,36 @@ export async function createCounsellor(req, res) {
     });
 
     // ✅ Generate JWT token for password setup (matches your auth.controller.js)
+    // A removed counsellor ID may be reused if AUTO_INCREMENT was reset. Old
+    // leads can then appear assigned to this new profile. Clear only links on
+    // leads created before the profile existed.
+    const [staleAssignments] = await rawDb.query(
+      `SELECT l.id FROM leads l
+       JOIN counsellors c ON c.id = l.counsellor_id
+       WHERE c.id = ? AND l.created_at < c.created_at`,
+      [counsellor.id],
+    );
+    if (staleAssignments.length) {
+      await rawDb.query(
+        `UPDATE leads l
+         JOIN counsellors c ON c.id = l.counsellor_id
+         SET l.counsellor_id = NULL
+         WHERE c.id = ? AND l.created_at < c.created_at`,
+        [counsellor.id],
+      );
+      for (const lead of staleAssignments) {
+        await logActivity({
+          leadId: lead.id,
+          actionType: "counsellor_unassigned",
+          fromValue: String(counsellor.id),
+          note: "Cleared a stale counsellor assignment left by a reused counsellor record ID.",
+          performedBy: req.user?.id,
+          performedByRole: req.user?.role,
+          performedByName: req.user?.name,
+        });
+      }
+    }
+
     const token = jwt.sign(
       { 
         id: user.id, 

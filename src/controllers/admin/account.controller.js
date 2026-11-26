@@ -62,6 +62,11 @@ const getStudentAndAppDetails = async (applicationId) => {
   );
   if (univRows && univRows.length > 0) universityName = univRows[0].name;
 
+  const userId = application.user_id || lead.user_id;
+  if (!userId) {
+    throw new Error(`No associated student account for application ${applicationId}`);
+  }
+
   const studentName = lead.name;
   const appReference = `#${application.id} - ${universityName || application.university_id || 'N/A'}`;
 
@@ -69,7 +74,7 @@ const getStudentAndAppDetails = async (applicationId) => {
     studentName,
     appReference,
     studentId: lead.id,
-    userId: application.user_id,
+    userId,
   };
 };
 
@@ -375,7 +380,11 @@ export const createTransaction = async (req, res) => {
         const studentEmail = leadRows?.[0]?.email;
 
         const [appDetails] = await rawDb.query(
-          'SELECT target_university, course FROM applications WHERE id = ?',
+          `SELECT u.name AS target_university, cv.name AS course
+           FROM applications a
+           LEFT JOIN universities u ON u.id = a.university_id
+           LEFT JOIN config_values cv ON cv.id = a.course_id
+           WHERE a.id = ?`,
           [application_id]
         );
         const applicationDetails = appDetails?.[0]
@@ -523,7 +532,11 @@ export const createDebitTransaction = async (req, res) => {
       const studentEmail = leadRows?.[0]?.email;
 
       const [appDetails] = await rawDb.query(
-        'SELECT target_university, course FROM applications WHERE id = ?',
+        `SELECT u.name AS target_university, cv.name AS course
+         FROM applications a
+         LEFT JOIN universities u ON u.id = a.university_id
+         LEFT JOIN config_values cv ON cv.id = a.course_id
+         WHERE a.id = ?`,
         [application_id]
       );
       const applicationDetails = appDetails?.[0]

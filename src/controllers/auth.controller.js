@@ -1,9 +1,85 @@
 // src/controllers/auth.controller.js
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
+import { createHmac } from "node:crypto";
 import db from "../models/mysql/index.js";
+import { sendPasswordResetEmail } from "../services/email.service.js";
 
 const TOKEN_EXPIRY = "2h";
+
+const passwordResetSecret = (user) => createHmac("sha256", process.env.JWT_SECRET)
+    .update(`${user.id}:${user.password_hash}:password-reset`)
+    .digest("hex");
+
+export async function requestPasswordReset(req, res) {
+    const genericMessage = "If an account exists for that email, a password reset link will be sent shortly.";
+    try {
+        const email = String(req.body?.email || "").trim().toLowerCase();
+        if (!/^\S+@\S+\.\S+$/.test(email)) {
+            return res.status(400).json({ success: false, message: "Enter a valid email address." });
+        }
+
+        const user = await db.User.findOne({ where: { email } });
+        if (user && user.password_hash && user.password_hash !== "PENDING_SETUP") {
+            const token = jwt.sign(
+                { id: user.id, email: user.email, purpose: "password_reset" },
+                passwordResetSecret(user),
+                { expiresIn: "20m" }
+            );
+            const frontendUrl = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/$/, "");
+            await sendPasswordResetEmail({ name: user.name, email: user.email, resetLink: `${frontendUrl}/reset-password?token=${encodeURIComponent(token)}` });
+        }
+
+        return res.json({ success: true, message: genericMessage });
+    } catch (error) {
+        console.error("Password reset request failed:", error);
+        // Keep the response generic so the endpoint does not reveal registered addresses.
+        return res.json({ success: true, message: genericMessage });
+    }
+}
+
+export async function verifyPasswordResetToken(req, res) {
+    try {
+        const { token } = req.query;
+        if (!token) return res.status(400).json({ success: false, valid: false, message: "Reset link is missing." });
+        const decoded = jwt.decode(token);
+        if (!decoded?.id || decoded.purpose !== "password_reset") throw new Error("Invalid reset token");
+        const user = await db.User.findByPk(decoded.id);
+        if (!user || user.email !== decoded.email || !user.password_hash || user.password_hash === "PENDING_SETUP") throw new Error("Invalid reset token");
+        jwt.verify(token, passwordResetSecret(user));
+        return res.json({ success: true, valid: true, user: { name: user.name, email: user.email } });
+    } catch {
+        return res.status(400).json({ success: false, valid: false, message: "This password reset link is invalid, expired, or already used." });
+    }
+}
+
+export async function resetPassword(req, res) {
+    try {
+        const { token, password } = req.body || {};
+        if (!token || !password) return res.status(400).json({ success: false, message: "Reset link and new password are required." });
+        if (typeof password !== "string" || password.length < 6) return res.status(400).json({ success: false, message: "Password must be at least 6 characters." });
+
+        const decoded = jwt.decode(token);
+        if (!decoded?.id || decoded.purpose !== "password_reset") throw new Error("Invalid reset token");
+        const user = await db.User.findByPk(decoded.id);
+        if (!user || user.email !== decoded.email || !user.password_hash || user.password_hash === "PENDING_SETUP") throw new Error("Invalid reset token");
+        jwt.verify(token, passwordResetSecret(user));
+
+        const passwordHash = await bcrypt.hash(password, 10);
+        // Including the previous password hash makes token consumption atomic and one-time.
+        const updated = await db.User.update(
+            { password_hash: passwordHash },
+            { where: { id: user.id, email: user.email, password_hash: user.password_hash } }
+        );
+        if (!updated) throw new Error("Reset link was already used");
+        return res.json({ success: true, message: "Password reset successfully. You can now sign in." });
+    } catch (error) {
+        const message = error?.name === "TokenExpiredError"
+            ? "This password reset link has expired. Request a new one."
+            : "This password reset link is invalid, expired, or already used.";
+        return res.status(400).json({ success: false, message });
+    }
+}
 
 const generateToken = (user) => {
     return jwt.sign(

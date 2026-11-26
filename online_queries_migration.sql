@@ -67,6 +67,23 @@ CREATE TABLE IF NOT EXISTS `online_queries` (
   KEY `idx_oq_deleted` (`is_deleted`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Preserve the selected destination catalog relationship for chatbot and web forms.
+-- Additive and safe for installations where this table already exists.
+SET @online_queries_country_id_sql = (
+  SELECT IF(
+    COUNT(*) = 0,
+    'ALTER TABLE `online_queries` ADD COLUMN `preferred_country_id` int DEFAULT NULL AFTER `preferred_country`',
+    'SELECT 1'
+  )
+  FROM information_schema.columns
+  WHERE table_schema = DATABASE()
+    AND table_name = 'online_queries'
+    AND column_name = 'preferred_country_id'
+);
+PREPARE online_queries_country_id_stmt FROM @online_queries_country_id_sql;
+EXECUTE online_queries_country_id_stmt;
+DEALLOCATE PREPARE online_queries_country_id_stmt;
+
 
 -- ============================================================================
 -- PART 2 — `leads`.`online_query_id`
