@@ -7,7 +7,6 @@ import path from "path";
 import { fileURLToPath } from "url";
 import fs from "fs";
 
-import { connectMongo } from "./src/config/mongo.js";
 // ✅ Remove Sequelize import
 // import sequelize from "./src/config/db.js";
 // ✅ Remove Sequelize models import
@@ -65,14 +64,11 @@ const PORT = process.env.PORT || 3001;
 
 async function start() {
   try {
-    // ✅ Connect to MongoDB
-    await connectMongo();
-
     // ✅ Test MySQL connection (mysql2/promise)
-    await db.query('SELECT 1');
+    await db.master.query('SELECT 1');
     await checkChatbotStartup();
 
-    server.listen(PORT, () => {
+    server.listen(PORT, "0.0.0.0", () => {
       console.log(`🚀 Server running on port ${PORT}`);
     });
 

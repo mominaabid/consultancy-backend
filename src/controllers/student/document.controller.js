@@ -1,9 +1,11 @@
 // src/controllers/student/document.controller.js
 
 import rawDb from "../../config/db.js";
-import { uploadFile, deleteFile } from "../../services/fileUpload.service.js";
+import { uploadVaultFile, deleteFile } from "../../services/fileUpload.service.js";
+import { validateVaultFile, normalizeEmail } from "../../services/documentVaultRules.js";
 import { logActivity } from "../../services/activityLog.service.js";
 import { logApplicationActivity } from "../../services/applicationActivityLog.service.js";
+import { notifyDocumentUploaded } from "../../services/documentNotification.service.js";
 
 const ALLOWED_MIMES = [
   "image/jpeg",
@@ -38,6 +40,7 @@ export async function getDocumentTypes(req, res) {
        FROM config_values 
        WHERE type = 'document_type' 
        AND is_deleted = 0 
+       AND is_active = 1
        ORDER BY name ASC`
     );
 
@@ -173,10 +176,12 @@ export async function getStudentsWithApplications(req, res) {
             d.reviewed_by
            FROM student_documents d
            LEFT JOIN config_values cv ON d.doc_value = cv.id
-           WHERE d.application_id = ? 
+           WHERE (d.application_id = ? OR EXISTS (
+             SELECT 1 FROM application_document_links adl WHERE adl.application_id=? AND adl.document_id=d.id
+           ))
            AND d.is_deleted = 0
            ORDER BY d.created_at DESC`,
-          [app.id]
+          [app.id, app.id]
         );
 
         app.documents = documents || [];
@@ -389,10 +394,13 @@ export async function uploadDocument(req, res) {
 
     // Get lead by email or user ID
     let lead;
-    if (student_email) {
+    if (req.user.role === "student") {
+      const [leadRows] = await rawDb.query("SELECT * FROM leads WHERE user_id = ? AND is_deleted = 0 LIMIT 1", [req.user.id]);
+      lead = leadRows?.[0] || null;
+    } else if (student_email) {
       const [leadRows] = await rawDb.query(
-        "SELECT * FROM leads WHERE email = ? AND is_deleted = 0 LIMIT 1",
-        [student_email]
+        "SELECT * FROM leads WHERE LOWER(TRIM(email)) = ? AND is_deleted = 0 LIMIT 1",
+        [normalizeEmail(student_email)]
       );
       lead = leadRows?.[0] || null;
     } else {
@@ -408,6 +416,15 @@ export async function uploadDocument(req, res) {
         .status(404)
         .json({ success: false, message: "Student lead not found" });
     }
+
+    if (req.user.role === "counsellor") {
+      const [counsellors] = await rawDb.query("SELECT id FROM counsellors WHERE user_id=? AND is_deleted=0 LIMIT 1", [req.user.id]);
+      if (!counsellors?.[0] || Number(lead.counsellor_id) !== Number(counsellors[0].id)) {
+        return res.status(403).json({ success: false, message: "You are not assigned to this student." });
+      }
+    }
+    const fileError = validateVaultFile(file, false);
+    if (fileError) return res.status(400).json({ success: false, message: fileError });
 
     // Verify application belongs to this student
     const [appRows] = await rawDb.query(
@@ -493,22 +510,32 @@ export async function uploadDocument(req, res) {
       }
     }
 
-    // Upload file
+    // Guard duplicates by normalized student identity, across every application.
     const docTypeName = await getDocTypeName(docValueId);
-    const { fileUrl } = await uploadFile(file, lead.id, docTypeName || "document");
+    const [activeVaultDocs] = await rawDb.query(
+      `SELECT id FROM student_documents WHERE LOWER(TRIM(student_email))=? AND doc_value=?
+       AND is_deleted=0 AND LOWER(status) NOT IN ('rejected') LIMIT 1`,
+      [normalizeEmail(lead.email), docValueId],
+    );
+    if (activeVaultDocs?.length) {
+      return res.status(409).json({ success: false, message: `Remove the previous ${docTypeName || "document"} first, then add the new one.` });
+    }
 
-    // Check if document already exists
+    // A rejected entry for this same application is replaced in place.
     const [existingDocs] = await rawDb.query(
       `SELECT * FROM student_documents 
        WHERE student_id = ? 
        AND application_id = ? 
        AND doc_value = ? 
+       AND LOWER(status) = 'rejected'
        AND is_deleted = 0 
        LIMIT 1`,
       [lead.id, parseInt(application_id), docValueId]
     );
 
     const existingDoc = existingDocs?.[0];
+
+    const { fileUrl, fileMime, fileSize, originalName } = await uploadVaultFile(file, lead.email, docTypeName || "document");
 
     // Determine status
     let status = "pending";
@@ -522,12 +549,19 @@ export async function uploadDocument(req, res) {
 
     if (existingDoc) {
       if (existingDoc.file_path) {
-        await deleteFile(existingDoc.file_path.split("/").pop());
+        const [otherReferences] = await rawDb.query(
+          "SELECT id FROM student_documents WHERE file_path=? AND id<>? AND is_deleted=0 LIMIT 1",
+          [existingDoc.file_path, existingDoc.id],
+        );
+        const previousFileKey = String(existingDoc.file_path).split("/uploads/documents/")[1];
+        if (!otherReferences.length && previousFileKey) await deleteFile(previousFileKey);
       }
 
       await rawDb.query(
         `UPDATE student_documents 
          SET file_path = ?, 
+             student_email = LOWER(TRIM(?)),
+             original_file_name = ?, mime_type = ?, size_bytes = ?, uploaded_by_role = ?,
              status = ?, 
              is_received = ?,
              is_collective = ?,
@@ -542,6 +576,11 @@ export async function uploadDocument(req, res) {
          WHERE id = ?`,
         [
           fileUrl,
+          lead.email,
+          originalName,
+          fileMime,
+          fileSize,
+          req.user.role || "student",
           status,
           is_received === "true" || is_received === true ? 1 : 0,
           is_collective === "true" || is_collective === true ? 1 : 0,
@@ -556,16 +595,21 @@ export async function uploadDocument(req, res) {
     } else {
       const [result] = await rawDb.query(
         `INSERT INTO student_documents 
-          (student_id, application_id, doc_value, file_path, status, 
+          (student_id, student_email, application_id, doc_value, file_path, original_file_name, mime_type, size_bytes, status, uploaded_by_role,
            is_received, is_collective, collective_doc_ids,
            uploaded_by, uploaded_by_id, notes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+         VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
         [
           lead.id,
+          lead.email,
           parseInt(application_id),
           docValueId,
           fileUrl,
+          originalName,
+          fileMime,
+          fileSize,
           status,
+          req.user.role || "student",
           is_received === "true" || is_received === true ? 1 : 0,
           is_collective === "true" || is_collective === true ? 1 : 0,
           processedCollectiveIds ? JSON.stringify(processedCollectiveIds) : null,
@@ -576,6 +620,15 @@ export async function uploadDocument(req, res) {
       );
       documentId = result.insertId;
     }
+    await rawDb.query(
+      "INSERT IGNORE INTO application_document_links (application_id, document_id, attached_by, attached_by_role) VALUES (?, ?, ?, ?)",
+      [parseInt(application_id), documentId, req.user.id, req.user.role || "student"],
+    );
+    await rawDb.query(
+      `INSERT INTO document_audit_logs (document_id, student_email, application_id, action, user_id, user_role, details)
+       VALUES (?, LOWER(TRIM(?)), ?, 'upload', ?, ?, JSON_OBJECT('documentType', ?))`,
+      [documentId, lead.email, parseInt(application_id), req.user.id, req.user.role || "student", docTypeName || "Document"],
+    );
 
     // Get the inserted/updated document
     const [docRows] = await rawDb.query(
@@ -605,6 +658,15 @@ export async function uploadDocument(req, res) {
       performedBy: req.user.id,
       performedByRole: req.user.role || "student",
       performedByName: req.user.name,
+    });
+
+    await notifyDocumentUploaded({
+      lead,
+      applicationId: parseInt(application_id),
+      documentId,
+      docType: docTypeName || "Document",
+      uploaderRole: req.user.role,
+      uploaderName: req.user.name,
     });
 
     res.status(201).json({
@@ -640,14 +702,14 @@ export async function getMyDocuments(req, res) {
     const { application_id } = req.query;
 
     const lead = await getLeadForUser(userId, userEmail);
-    if (!lead) {
+    if (!lead && application_id) {
       return res.status(404).json({ success: false, message: "Student profile not found" });
     }
 
     if (application_id) {
       const [appRows] = await rawDb.query(
         "SELECT id FROM applications WHERE id = ? AND is_deleted = 0 AND (user_id = ? OR lead_id = ?) LIMIT 1",
-        [parseInt(application_id), userId, lead.id],
+        [parseInt(application_id), userId, lead?.id || -1],
       );
 
       if (!appRows || appRows.length === 0) {
@@ -659,6 +721,7 @@ export async function getMyDocuments(req, res) {
       SELECT
         d.id,
         d.application_id,
+        d.student_email,
         d.doc_value AS doc_type_id,
         dcv.name AS doc_type,
         dcv.name AS doc_type_label,
@@ -676,27 +739,36 @@ export async function getMyDocuments(req, res) {
         d.uploaded_by,
         d.uploaded_by_id,
         d.reviewed_by,
-        d.updated_at
+        d.updated_at,
+        d.original_file_name,
+        d.mime_type,
+        d.size_bytes,
+        d.page_range,
+        COALESCE((SELECT JSON_ARRAYAGG(adl.application_id) FROM application_document_links adl WHERE adl.document_id=d.id), JSON_ARRAY()) AS application_ids
       FROM student_documents d
       LEFT JOIN config_values dcv ON d.doc_value = dcv.id
       WHERE d.is_deleted = 0
-      ${application_id ? "AND d.application_id = ?" : "AND d.student_id = ?"}
+      ${application_id ? "AND (d.application_id = ? OR EXISTS (SELECT 1 FROM application_document_links adl WHERE adl.document_id=d.id AND adl.application_id=?))" : "AND (d.student_id = ? OR LOWER(TRIM(d.student_email)) = LOWER(TRIM(?)))"}
       ORDER BY d.created_at DESC
     `;
 
     // Once ownership has been verified above, application_id is the reliable
     // scope for its documents. This also handles older applications linked by
     // user_id where the student's current lead row differs from application.lead_id.
-    const params = [application_id ? parseInt(application_id) : lead.id];
+    const params = application_id
+      ? [parseInt(application_id), parseInt(application_id)]
+      : [lead?.id || -1, normalizeVaultEmail(userEmail)];
 
     const [rows] = await rawDb.query(query, params);
 
-    res.json({ success: true, documents: rows || [] });
+    res.json({ success: true, documents: (rows || []).map((row) => ({ ...row, application_ids: typeof row.application_ids === "string" ? JSON.parse(row.application_ids) : row.application_ids })) });
   } catch (error) {
     console.error("Get student documents error:", error);
     res.status(500).json({ success: false, message: error.message });
   }
 }
+
+const normalizeVaultEmail = (email) => String(email || "").trim().toLowerCase();
 
 // ============================================
 // ✅ 8. DELETE DOCUMENT
@@ -718,18 +790,24 @@ export async function deleteDocument(req, res) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
-    if (!["pending", "rejected"].includes(document.status)) {
-      return res.status(400).json({ success: false, message: "Cannot delete document that is under review or verified" });
+    if (String(document.status).toLowerCase() === "verified") {
+      return res.status(403).json({ success: false, message: "Verified documents can only be removed by an admin or processing officer." });
     }
 
     if (document.file_path) {
-      const fileKey = document.file_path.split("/").pop();
-      await deleteFile(fileKey);
+      const fileKey = document.file_path.split("/uploads/documents/")[1];
+      const [otherReferences] = await rawDb.query("SELECT id FROM student_documents WHERE file_path=? AND is_deleted=0 AND id<>? LIMIT 1", [document.file_path, document.id]);
+      if (!otherReferences.length && fileKey) await deleteFile(fileKey);
     }
 
     await rawDb.query(
       "UPDATE student_documents SET is_deleted = 1, updated_at = NOW() WHERE id = ?",
       [document.id]
+    );
+    await rawDb.query(
+      `INSERT INTO document_audit_logs (document_id, student_email, application_id, action, user_id, user_role)
+       VALUES (?, LOWER(TRIM(?)), ?, 'delete', ?, ?)`,
+      [document.id, document.student_email || lead.email, document.application_id || null, req.user.id, req.user.role],
     );
 
     await logActivity({
@@ -765,7 +843,7 @@ export async function deleteDocument(req, res) {
 export async function getMobileDocs(req, res) {
   try {
     const [mobileDocs] = await rawDb.query(
-      "SELECT id, name, type FROM config_values WHERE type = 'document_type' AND is_deleted = 0 ORDER BY name ASC"
+      "SELECT id, name, type FROM config_values WHERE type = 'document_type' AND is_deleted = 0 AND is_active = 1 ORDER BY name ASC"
     );
 
     res.status(200).json({

@@ -4,8 +4,15 @@ import bcrypt from "bcryptjs";
 import { createHmac } from "node:crypto";
 import db from "../models/mysql/index.js";
 import { sendPasswordResetEmail } from "../services/email.service.js";
+import { findTenantByCode, getTenantPool } from "../config/tenantDatabase.js";
+import { runWithTenant } from "../config/tenantContext.js";
 
 const TOKEN_EXPIRY = "2h";
+const assertTokenTenant = (decoded, tenant) => {
+    if (!tenant || Number(decoded.tenantId) !== Number(tenant.id) || String(decoded.companyCode) !== String(tenant.code)) {
+        throw new Error("Token does not belong to this company");
+    }
+};
 
 const passwordResetSecret = (user) => createHmac("sha256", process.env.JWT_SECRET)
     .update(`${user.id}:${user.password_hash}:password-reset`)
@@ -22,12 +29,12 @@ export async function requestPasswordReset(req, res) {
         const user = await db.User.findOne({ where: { email } });
         if (user && user.password_hash && user.password_hash !== "PENDING_SETUP") {
             const token = jwt.sign(
-                { id: user.id, email: user.email, purpose: "password_reset" },
+                { id: user.id, email: user.email, purpose: "password_reset", tenantId: req.tenant.id, companyCode: req.tenant.code },
                 passwordResetSecret(user),
                 { expiresIn: "20m" }
             );
             const frontendUrl = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/$/, "");
-            await sendPasswordResetEmail({ name: user.name, email: user.email, resetLink: `${frontendUrl}/reset-password?token=${encodeURIComponent(token)}` });
+            await sendPasswordResetEmail({ name: user.name, email: user.email, resetLink: `${frontendUrl}/reset-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${encodeURIComponent(token)}` });
         }
 
         return res.json({ success: true, message: genericMessage });
@@ -44,6 +51,7 @@ export async function verifyPasswordResetToken(req, res) {
         if (!token) return res.status(400).json({ success: false, valid: false, message: "Reset link is missing." });
         const decoded = jwt.decode(token);
         if (!decoded?.id || decoded.purpose !== "password_reset") throw new Error("Invalid reset token");
+        if (Number(decoded.tenantId) !== Number(req.tenant.id) || String(decoded.companyCode) !== String(req.tenant.code)) throw new Error("Invalid reset token");
         const user = await db.User.findByPk(decoded.id);
         if (!user || user.email !== decoded.email || !user.password_hash || user.password_hash === "PENDING_SETUP") throw new Error("Invalid reset token");
         jwt.verify(token, passwordResetSecret(user));
@@ -61,6 +69,7 @@ export async function resetPassword(req, res) {
 
         const decoded = jwt.decode(token);
         if (!decoded?.id || decoded.purpose !== "password_reset") throw new Error("Invalid reset token");
+        if (Number(decoded.tenantId) !== Number(req.tenant.id) || String(decoded.companyCode) !== String(req.tenant.code)) throw new Error("Invalid reset token");
         const user = await db.User.findByPk(decoded.id);
         if (!user || user.email !== decoded.email || !user.password_hash || user.password_hash === "PENDING_SETUP") throw new Error("Invalid reset token");
         jwt.verify(token, passwordResetSecret(user));
@@ -81,33 +90,40 @@ export async function resetPassword(req, res) {
     }
 }
 
-const generateToken = (user) => {
+const generateToken = (user, tenant) => {
     return jwt.sign(
         { 
             id: user.id, 
+            userId: user.id,
             email: user.email, 
             role: user.role,
-            name: user.name
+            name: user.name,
+            tenantId: tenant.id,
+            companyCode: tenant.code,
         },
         process.env.JWT_SECRET,
         { expiresIn: TOKEN_EXPIRY }
     );
 };
 
-export async function login(req, res) {
+async function tenantLogin(req, res, requiredRole = null) {
     try {
-        const { email, password } = req.body;
+        const { email, password, companyCode } = req.body || {};
 
-        if (!email || !password) {
+        if (!companyCode || !email || !password) {
             return res.status(400).json({
                 success: false,
-                message: "Email and password are required."
+                message: "Company code, email, and password are required."
             });
         }
 
-        const user = await db.User.findOne({
-            where: { email }
-        });
+        const company = await findTenantByCode(companyCode);
+        if (!company) return res.status(401).json({ success: false, message: "Invalid company code or credentials." });
+        if (Number(company.is_active) !== 1) return res.status(403).json({ success: false, message: "This company account is inactive." });
+        const tenant = { id: Number(company.id), name: company.name, code: company.code, db: await getTenantPool(company) };
+
+        return await runWithTenant(tenant, async () => {
+        const user = await db.User.findOne({ where: { email: String(email).trim().toLowerCase(), ...(requiredRole ? { role: requiredRole } : {}) } });
 
         if (!user) {
             return res.status(401).json({
@@ -131,7 +147,7 @@ export async function login(req, res) {
             });
         }
 
-        const token = generateToken(user);
+        const token = generateToken(user, tenant);
         delete user.password_hash;
 
         res.json({
@@ -148,15 +164,17 @@ export async function login(req, res) {
             }
         });
 
+        });
     } catch (error) {
-        console.error("Login error:", error);
+        console.error("Tenant login failed:", error.code || error.message || error.name || "database error");
         res.status(500).json({
             success: false,
-            message: "Server error",
-            error: error.message
+            message: "Unable to sign in right now. Please try again."
         });
     }
 }
+
+export async function login(req, res) { return tenantLogin(req, res); }
 
 export async function getMe(req, res) {
     try {
@@ -170,6 +188,8 @@ export async function getMe(req, res) {
                 message: "User not found"
             });
         }
+
+        delete user.password_hash;
 
         res.json({
             success: true,
@@ -187,67 +207,7 @@ export async function getMe(req, res) {
 }
 
 export async function counsellorLogin(req, res) {
-    try {
-        const { email, password } = req.body;
-
-        if (!email || !password) {
-            return res.status(400).json({
-                success: false,
-                message: "Email and password are required."
-            });
-        }
-
-        const user = await db.User.findOne({
-            where: { email, role: 'counsellor' }
-        });
-
-        if (!user) {
-            return res.status(401).json({
-                success: false,
-                message: "Counsellor not found"
-            });
-        }
-
-        if (user.is_active === 0) {
-            return res.status(401).json({
-                success: false,
-                message: "Account is inactive."
-            });
-        }
-
-        const isMatch = await bcrypt.compare(password, user.password_hash);
-        if (!isMatch) {
-            return res.status(401).json({
-                success: false,
-                message: "Invalid credentials"
-            });
-        }
-
-        const token = generateToken(user);
-        delete user.password_hash;
-
-        res.json({
-            success: true,
-            data: {
-                token,
-                user: {
-                    id: user.id,
-                    name: user.name,
-                    email: user.email,
-                    role: user.role,
-                    is_active: user.is_active
-                }
-            }
-        });
-
-    } catch (error) {
-        console.error("Counsellor login error:", error);
-        res.status(500).json({
-            success: false,
-            message: "Server error",
-            error: error.message
-        });
-    }
+    return tenantLogin(req, res, "counsellor");
 }
 
 export async function changePassword(req, res) {
@@ -319,6 +279,7 @@ export async function verifySetupToken(req, res) {
         }
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        assertTokenTenant(decoded, req.tenant);
         if (decoded.role !== "student" || decoded.purpose !== "setup") {
             return res.status(400).json({
                 success: false,
@@ -380,6 +341,7 @@ export async function setupPassword(req, res) {
         }
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        assertTokenTenant(decoded, req.tenant);
         if (decoded.role !== "student" || decoded.purpose !== "setup") {
             return res.status(400).json({
                 success: false,
@@ -432,6 +394,7 @@ export async function verifyCounsellorSetupToken(req, res) {
 
         // ✅ Verify JWT token
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        assertTokenTenant(decoded, req.tenant);
         // ✅ Find user
         const user = await db.User.findOne({
             where: { 
@@ -510,6 +473,7 @@ export async function setupCounsellorPassword(req, res) {
 
         // ✅ Verify JWT token
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        assertTokenTenant(decoded, req.tenant);
         // ✅ Find user
         const user = await db.User.findOne({
             where: { 
@@ -567,67 +531,7 @@ export async function setupCounsellorPassword(req, res) {
     }
 }
 export async function processingOfficerLogin(req, res) {
-    try {
-        const { email, password } = req.body;
-
-        if (!email || !password) {
-            return res.status(400).json({
-                success: false,
-                message: "Email and password are required."
-            });
-        }
-
-        const user = await db.User.findOne({
-            where: { email, role: 'processing_officer' }
-        });
-
-        if (!user) {
-            return res.status(401).json({
-                success: false,
-                message: "Processing officer not found"
-            });
-        }
-
-        if (user.is_active === 0) {
-            return res.status(401).json({
-                success: false,
-                message: "Account is inactive."
-            });
-        }
-
-        const isMatch = await bcrypt.compare(password, user.password_hash);
-        if (!isMatch) {
-            return res.status(401).json({
-                success: false,
-                message: "Invalid credentials"
-            });
-        }
-
-        const token = generateToken(user);
-        delete user.password_hash;
-
-        res.json({
-            success: true,
-            data: {
-                token,
-                user: {
-                    id: user.id,
-                    name: user.name,
-                    email: user.email,
-                    role: user.role,
-                    is_active: user.is_active
-                }
-            }
-        });
-
-    } catch (error) {
-        console.error("Processing officer login error:", error);
-        res.status(500).json({
-            success: false,
-            message: "Server error",
-            error: error.message
-        });
-    }
+    return tenantLogin(req, res, "processing_officer");
 }
 
 export async function verifyProcessingOfficerSetupToken(req, res) {
@@ -642,6 +546,7 @@ export async function verifyProcessingOfficerSetupToken(req, res) {
         }
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        assertTokenTenant(decoded, req.tenant);
 
         const user = await db.User.findOne({
             where: {
@@ -715,6 +620,7 @@ export async function setupProcessingOfficerPassword(req, res) {
         }
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        assertTokenTenant(decoded, req.tenant);
 
         const user = await db.User.findOne({
             where: {

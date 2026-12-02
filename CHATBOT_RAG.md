@@ -1,4 +1,4 @@
-# Educatia public chatbot (Gemini + Pinecone)
+# Qubix public chatbot (Gemini + Pinecone)
 
 The public widget calls `POST /api/v1/chatbot/chat`. Gemini and Pinecone credentials stay in this backend's `.env`; the widget sends only the user message and recent conversation history.
 

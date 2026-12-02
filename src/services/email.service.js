@@ -5,14 +5,14 @@ const FROM_EMAIL = process.env.RESEND_FROM_EMAIL || 'onboarding@resend.dev';
 
 export async function sendPasswordResetEmail({ name, email, resetLink }) {
   const { data, error } = await resend.emails.send({
-    from: `"Educatia" <${FROM_EMAIL}>`,
+    from: `"Qubix" <${FROM_EMAIL}>`,
     to: email,
-    subject: "Reset your Educatia password",
+    subject: "Reset your Qubix password",
     html: `
-      <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:#172554">
+      <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:var(--brand-navy)">
         <h2 style="color:#0d9488">Reset your password</h2>
         <p>Hello ${name || "there"},</p>
-        <p>We received a request to reset the password for your Educatia account. Use the button below to choose a new password.</p>
+        <p>We received a request to reset the password for your Qubix account. Use the button below to choose a new password.</p>
         <p style="margin:28px 0"><a href="${resetLink}" style="display:inline-block;background:#0d9488;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700">Reset password</a></p>
         <p style="color:#64748b;font-size:13px">This link expires in 20 minutes and can be used once. If you did not request this, you can ignore this email.</p>
       </div>
@@ -30,12 +30,12 @@ export async function sendCounsellorPasswordSetupEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia" <${FROM_EMAIL}>`,
+      from: `"Qubix" <${FROM_EMAIL}>`,
       to: email,
-      subject: "Set up your Educatia counsellor account",
+      subject: "Set up your Qubix counsellor account",
       html: `
         <div style="font-family: sans-serif; max-width: 500px; margin: 0 auto;">
-          <h2 style="color: #0d9488;">Welcome to Educatia, ${name}!</h2>
+          <h2 style="color: #0d9488;">Welcome to Qubix, ${name}!</h2>
           
           <p>
             Your counsellor account has been created. Click the button below to set your password and access your dashboard.
@@ -56,7 +56,7 @@ export async function sendCounsellorPasswordSetupEmail({
           <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;">
           
           <p style="color:#9ca3af; font-size:11px; text-align:center;">
-            &copy; ${new Date().getFullYear()} Educatia. All rights reserved.
+            &copy; ${new Date().getFullYear()} Qubix. All rights reserved.
           </p>
         </div>
       `,
@@ -74,12 +74,12 @@ export async function sendPasswordSetupEmail({ name, email, setupLink }) {
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia" <${FROM_EMAIL}>`,
+      from: `"Qubix" <${FROM_EMAIL}>`,
       to: email,
-      subject: "Set up your Educatia student account",
+      subject: "Set up your Qubix student account",
       html: `
         <div style="font-family: sans-serif; max-width: 500px; margin: 0 auto;">
-          <h2 style="color: #0d9488;">Welcome to Educatia, ${name}!</h2>
+          <h2 style="color: #0d9488;">Welcome to Qubix, ${name}!</h2>
           <p>Your counsellor has moved your application forward. Click below to set your password.</p>
 
           <a href="${setupLink}" 
@@ -105,13 +105,13 @@ export async function sendPasswordSetupEmail({ name, email, setupLink }) {
   }
 }
 
-// 🌐 Notify an admin that a new lead just arrived from the Educatia website
+// 🌐 Notify an admin that a new lead just arrived from the Qubix website
 export async function sendNewWebsiteLeadEmail({ adminEmail, adminName, lead }) {
   try {
 
     const reference = `EDU-${lead.id}`;
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Website" <${FROM_EMAIL}>`,
+      from: `"Qubix Website" <${FROM_EMAIL}>`,
       to: adminEmail,
       subject: `🌐 New website lead: ${lead.name}${
         lead.preferred_country ? ` — ${lead.preferred_country}` : ""
@@ -120,14 +120,14 @@ export async function sendNewWebsiteLeadEmail({ adminEmail, adminName, lead }) {
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
           <div style="background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%); padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">🌐 New Website Lead</h1>
-            <p style="color: #ccfbf1; margin: 10px 0 0 0;">Someone just applied via the Educatia website</p>
+            <p style="color: #ccfbf1; margin: 10px 0 0 0;">Someone just applied via the Qubix website</p>
           </div>
 
           <div style="padding: 30px; background: white;">
             <h2 style="color: #1f2937;">Hi ${adminName || "there"},</h2>
 
             <p style="color: #4b5563; line-height: 1.6;">
-              A new lead has just been submitted through the Educatia website and is waiting in the <strong>New</strong> stage of the Leads page.
+              A new lead has just been submitted through the Qubix website and is waiting in the <strong>New</strong> stage of the Leads page.
             </p>
 
             <div style="background: #f0fdfa; border-left: 4px solid #0d9488; padding: 20px; border-radius: 12px; margin: 25px 0;">
@@ -168,7 +168,7 @@ export async function sendNewOnlineQueryEmail({ adminEmail, adminName, query }) 
 
     const reference = `EDU-Q-${query.id}`;
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Website" <${FROM_EMAIL}>`,
+      from: `"Qubix Website" <${FROM_EMAIL}>`,
       to: adminEmail,
       subject: `🌐 New online query: ${query.name}${
         query.preferred_country ? ` — ${query.preferred_country}` : ""
@@ -177,7 +177,7 @@ export async function sendNewOnlineQueryEmail({ adminEmail, adminName, query }) 
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
           <div style="background: linear-gradient(135deg, #2563EB 0%, #1e40af 100%); padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">🌐 New Online Query</h1>
-            <p style="color: #dbeafe; margin: 10px 0 0 0;">Someone just submitted the Educatia website form</p>
+            <p style="color: #dbeafe; margin: 10px 0 0 0;">Someone just submitted the Qubix website form</p>
           </div>
 
           <div style="padding: 30px; background: white;">
@@ -227,9 +227,9 @@ export async function sendLeadConfirmationEmail({ to, name, reference }) {
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia" <${FROM_EMAIL}>`,
+      from: `"Qubix" <${FROM_EMAIL}>`,
       to,
-      subject: "We've received your request — Educatia",
+      subject: "We've received your request — Qubix",
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 500px; margin: 0 auto;">
           <h2 style="color: #0d9488;">Thanks, ${name || "there"}!</h2>
@@ -247,7 +247,7 @@ export async function sendLeadConfirmationEmail({ to, name, reference }) {
           <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;">
 
           <p style="color:#9ca3af; font-size:11px; text-align:center;">
-            &copy; ${new Date().getFullYear()} Educatia. All rights reserved.
+            &copy; ${new Date().getFullYear()} Qubix. All rights reserved.
           </p>
         </div>
       `,
@@ -270,7 +270,7 @@ export async function sendApplicationInProgressEmail({
 }) {
   try {
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Admissions" <${FROM_EMAIL}>`,
+      from: `"Qubix Admissions" <${FROM_EMAIL}>`,
       to: email,
       subject: `Application created — ${university}`,
       html: `
@@ -308,7 +308,7 @@ export async function sendApplicationSubmittedEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Admissions" <${FROM_EMAIL}>`,
+      from: `"Qubix Admissions" <${FROM_EMAIL}>`,
       to: email,
       subject: `${name} — Application Submitted to ${university}`,
       html: `
@@ -371,7 +371,7 @@ export async function sendOfferReceivedEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Admissions" <${FROM_EMAIL}>`,
+      from: `"Qubix Admissions" <${FROM_EMAIL}>`,
       to: email,
       subject: `🎉 ${name} — Offer Letter Received from ${university}`,
       html: `
@@ -433,7 +433,7 @@ export async function sendFeeSubmittedEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Admissions" <${FROM_EMAIL}>`,
+      from: `"Qubix Admissions" <${FROM_EMAIL}>`,
       to: email,
       subject: `${name} — Fee Submitted for ${university}`,
       html: `
@@ -487,7 +487,7 @@ export async function sendVisaFiledEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Visas" <${FROM_EMAIL}>`,
+      from: `"Qubix Visas" <${FROM_EMAIL}>`,
       to: email,
       subject: `${name} — Visa Application Filed for ${university}`,
       html: `
@@ -553,7 +553,7 @@ export async function sendVisaApprovedEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Visas" <${FROM_EMAIL}>`,
+      from: `"Qubix Visas" <${FROM_EMAIL}>`,
       to: email,
       subject: `🎉 ${name} — Visa Approved for ${university}`,
       html: `
@@ -629,7 +629,7 @@ export async function sendApplicationRejectedEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Admissions" <${FROM_EMAIL}>`,
+      from: `"Qubix Admissions" <${FROM_EMAIL}>`,
       to: email,
       subject: `${name} — Application Status Update from ${university}`,
       html: `
@@ -697,7 +697,7 @@ export async function sendApplicationConfirmationEmail({
     });
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Admissions" <${FROM_EMAIL}>`,
+      from: `"Qubix Admissions" <${FROM_EMAIL}>`,
       to: email,
       subject: `Application Created Successfully - ${university}`,
       html: `
@@ -758,7 +758,7 @@ export async function sendApplicationConfirmationEmail({
           
           <div style="background: #f9fafb; padding: 20px; text-align: center; border-top: 1px solid #e5e7eb;">
             <p style="color: #9ca3af; font-size: 12px; margin: 0;">
-              &copy; ${new Date().getFullYear()} Educatia. All rights reserved.<br>
+              &copy; ${new Date().getFullYear()} Qubix. All rights reserved.<br>
               Empowering students to achieve their study abroad dreams.
             </p>
           </div>
@@ -799,9 +799,9 @@ export async function sendChatNotificationEmail({
     const senderLabel = senderRole === 'counsellor' ? 'Your Counsellor' : 'Your Student';
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia" <${FROM_EMAIL}>`,
+      from: `"Qubix" <${FROM_EMAIL}>`,
       to: recipientEmail,
-      subject: `💬 New message from ${senderName} - Educatia`,
+      subject: `💬 New message from ${senderName} - Qubix`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 500px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
           
@@ -818,7 +818,7 @@ export async function sendChatNotificationEmail({
             </p>
 
             <p style="color: #6b7280; font-size: 14px; margin: 0 0 20px 0;">
-              <strong>${senderName}</strong> sent you a message on Educatia:
+              <strong>${senderName}</strong> sent you a message on Qubix:
             </p>
 
             <div style="background: #f3f4f6; border-left: 4px solid ${themeColor}; border-radius: 8px; padding: 16px 20px; margin: 0 0 24px 0;">
@@ -837,13 +837,13 @@ export async function sendChatNotificationEmail({
             </div>
 
             <p style="color: #9ca3af; font-size: 12px; text-align: center; margin: 0;">
-              Log in to your Educatia portal to view and reply to this message.
+              Log in to your Qubix portal to view and reply to this message.
             </p>
           </div>
 
           <div style="background: #f9fafb; padding: 16px; text-align: center; border-top: 1px solid #e5e7eb;">
             <p style="color: #9ca3af; font-size: 11px; margin: 0;">
-              © ${new Date().getFullYear()} Educatia · You received this because someone messaged you on the platform.
+              © ${new Date().getFullYear()} Qubix · You received this because someone messaged you on the platform.
             </p>
           </div>
         </div>
@@ -878,9 +878,9 @@ export async function sendNoteAddedEmail({
 
   try {
     const { data, error } = await resend.emails.send({
-      from: `"Educatia" <${FROM_EMAIL}>`,
+      from: `"Qubix" <${FROM_EMAIL}>`,
       to: recipientEmail,
-      subject: `📝 New note on ${subjectLabel} - Educatia`,
+      subject: `📝 New note on ${subjectLabel} - Qubix`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 500px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
           <div style="background: linear-gradient(135deg, #00A78E 0%, #00865F 100%); padding: 24px 20px; text-align: center;">
@@ -908,7 +908,7 @@ export async function sendNoteAddedEmail({
           </div>
           <div style="background: #f9fafb; padding: 16px; text-align: center; border-top: 1px solid #e5e7eb;">
             <p style="color: #9ca3af; font-size: 11px; margin: 0;">
-              © ${new Date().getFullYear()} Educatia
+              © ${new Date().getFullYear()} Qubix
             </p>
           </div>
         </div>
@@ -956,7 +956,7 @@ export async function sendDebitNotificationEmail({
     }).format(outstandingBalance);
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Accounts" <${FROM_EMAIL}>`,
+      from: `"Qubix Accounts" <${FROM_EMAIL}>`,
       to: studentEmail,
       subject: `Fee Debited - Invoice ${invoiceNumber}`,
       html: `
@@ -1084,7 +1084,7 @@ export async function sendCreditNotificationEmail({
   // Send to student
   try {
     const { data, error } = await resend.emails.send({
-      from: `"Educatia Accounts" <${FROM_EMAIL}>`,
+      from: `"Qubix Accounts" <${FROM_EMAIL}>`,
       to: studentEmail,
       subject: `Payment Received - Invoice ${invoiceNumber}`,
       html: emailHtml(false),
@@ -1101,7 +1101,7 @@ export async function sendCreditNotificationEmail({
     for (const adminEmail of adminEmails) {
       try {
         const { data, error } = await resend.emails.send({
-          from: `"Educatia Accounts" <${FROM_EMAIL}>`,
+          from: `"Qubix Accounts" <${FROM_EMAIL}>`,
           to: adminEmail,
           subject: `Payment Received from ${studentName} - Invoice ${invoiceNumber}`,
           html: emailHtml(true),

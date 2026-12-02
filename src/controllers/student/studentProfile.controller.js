@@ -9,7 +9,28 @@ async function ensureStudentExists(userId, user) {
   );
 
   if (students && students.length > 0) {
+    await rawDb.query(
+      "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND (student_id IS NULL OR student_email IS NULL) AND is_deleted=0",
+      [students[0].id, user.email, user.email],
+    );
     return students[0];
+  }
+
+  // A counsellor can collect vault documents while this person is still a
+  // lead. Reuse that lead row on registration and bind those existing vault
+  // records to the student account instead of creating a second lead.
+  const [matchingLeads] = await rawDb.query(
+    `SELECT id FROM leads WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND is_deleted = 0
+     ORDER BY user_id IS NULL DESC LIMIT 1`,
+    [user.email],
+  );
+  if (matchingLeads?.[0]) {
+    await rawDb.query("UPDATE leads SET user_id=?, updated_at=NOW() WHERE id=?", [userId, matchingLeads[0].id]);
+    await rawDb.query(
+      "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND is_deleted=0",
+      [matchingLeads[0].id, user.email, user.email],
+    );
+    return matchingLeads[0];
   }
 
   // Auto-create student (lead) record
@@ -35,6 +56,11 @@ async function ensureStudentExists(userId, user) {
   const [newStudent] = await rawDb.query(
     `SELECT id FROM leads WHERE user_id = ? AND is_deleted = 0`,
     [userId]
+  );
+
+  await rawDb.query(
+    "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND is_deleted=0",
+    [newStudent[0].id, user.email, user.email],
   );
 
   return newStudent[0];

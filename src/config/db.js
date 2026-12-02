@@ -1,18 +1,22 @@
-import mysql from 'mysql2/promise';
-import dotenv from 'dotenv';
+import { getTenantContext } from "./tenantContext.js";
+import masterDb from "./masterDb.js";
 
-dotenv.config();
+function currentPool() {
+  const context = getTenantContext();
+  if (!context?.db) throw new Error("Tenant database context is required for this operation");
+  return context.db;
+}
 
-const pool = mysql.createPool({
-    host: process.env.DB_HOST || 'localhost',
-    user: process.env.DB_USER || 'root',
-    port: Number(process.env.DB_PORT) || 3306,
-    password: process.env.DB_PASSWORD || '',
-    database: process.env.DB_NAME || 'educatia_db',
-    waitForConnections: true,
-    connectionLimit: 10,
-    queueLimit: 0,
-    charset: 'utf8mb4',
-});
+// Existing controllers and model helpers import this object. Routing their
+// calls through AsyncLocalStorage keeps the established query code intact
+// while ensuring every request uses the verified tenant's pool.
+const db = {
+  query: (...args) => currentPool().query(...args),
+  execute: (...args) => currentPool().execute(...args),
+  getConnection: (...args) => currentPool().getConnection(...args),
+  get tenantContext() { return getTenantContext(); },
+  // Exposed only for startup health checks; business queries cannot use this.
+  master: masterDb,
+};
 
-export default pool;
+export default db;

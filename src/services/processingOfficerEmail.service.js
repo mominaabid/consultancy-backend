@@ -9,14 +9,14 @@ function emailShell({ preheader = "", bodyHtml }) {
       <div style="display:none;max-height:0;overflow:hidden;">${preheader}</div>
       <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.08);">
         <div style="background:linear-gradient(135deg,#0d9488,#0f766e);padding:28px 32px;">
-          <span style="color:#ffffff;font-size:20px;font-weight:700;letter-spacing:0.3px;">Educatia</span>
+          <span style="color:#ffffff;font-size:20px;font-weight:700;letter-spacing:0.3px;">Qubix</span>
         </div>
         <div style="padding:32px;color:#1f2937;font-size:14px;line-height:1.6;">
           ${bodyHtml}
         </div>
         <div style="padding:20px 32px;background:#f9fafb;border-top:1px solid #eef0f2;">
           <p style="margin:0;color:#9ca3af;font-size:12px;">
-            This is an automated message from Educatia. If you weren't expecting this email, please contact your administrator.
+            This is an automated message from Qubix. If you weren't expecting this email, please contact your administrator.
           </p>
         </div>
       </div>
@@ -32,15 +32,15 @@ export async function sendProcessingOfficerPasswordSetupEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia" <${FROM_EMAIL}>`,
+      from: `"Qubix" <${FROM_EMAIL}>`,
       to: email,
-      subject: "Welcome to Educatia — set up your processing officer account",
+      subject: "Welcome to Qubix — set up your processing officer account",
       html: emailShell({
-        preheader: `Your Educatia processing officer account is ready, ${name}. Set your password to get started.`,
+        preheader: `Your Qubix processing officer account is ready, ${name}. Set your password to get started.`,
         bodyHtml: `
           <h2 style="margin:0 0 16px;color:#111827;font-size:19px;">Welcome, ${name} 👋</h2>
           <p style="margin:0 0 16px;">
-            An Educatia processing officer account has been created for you. As a processing
+            A QUBIX processing officer account has been created for you. As a processing
             officer, you'll be assigned applications to take through the admissions pipeline —
             from submission through to visa filing. Set your password below to get started.
           </p>
@@ -83,7 +83,7 @@ export async function sendApplicationAssignmentEmail({
   try {
 
     const { data, error } = await resend.emails.send({
-      from: `"Educatia" <${FROM_EMAIL}>`,
+      from: `"Qubix" <${FROM_EMAIL}>`,
       to: [officerEmail],
       subject: `New application assigned to you — ${studentName || "Student"} (#${application.id})`,
       html: emailShell({

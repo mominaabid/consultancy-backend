@@ -79,12 +79,12 @@ export async function createProcessingOfficer(req, res) {
     });
 
     const token = jwt.sign(
-      { id: user.id, email: user.email, role: "processing_officer", purpose: "setup" },
+      { id: user.id, email: user.email, role: "processing_officer", purpose: "setup", tenantId: req.tenant.id, companyCode: req.tenant.code },
       process.env.JWT_SECRET,
       { expiresIn: "24h" },
     );
 
-    const setupLink = `${process.env.FRONTEND_URL}/processingOfficer/setup-password?token=${token}`;
+    const setupLink = `${process.env.FRONTEND_URL}/processingOfficer/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${token}`;
 
     await sendProcessingOfficerPasswordSetupEmail({ name, email, setupLink });
 

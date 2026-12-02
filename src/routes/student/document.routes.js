@@ -28,18 +28,15 @@ const upload = multer({
   fileFilter: (req, file, cb) => {
     const allowedTypes = [
       "application/pdf",
-      "application/msword",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       "image/jpeg",
       "image/png",
-      "image/webp",
     ];
     if (allowedTypes.includes(file.mimetype)) {
       cb(null, true);
     } else {
       cb(
         new Error(
-          "Invalid file type. Only PDF, DOC, DOCX, JPG, PNG, WEBP allowed."
+          "Invalid file type. Only PDF, JPG, and PNG are supported."
         ),
         false
       );
@@ -48,15 +45,13 @@ const upload = multer({
 });
 
 // ============================================
-// ✅ PUBLIC / CONFIG ROUTES (No auth required)
-// ============================================
-router.get("/config/document-type", getDocumentTypes);
-router.get("/mobile-docs", getMobileDocs);
-
-// ============================================
 // ✅ AUTHENTICATED ROUTES
 // ============================================
 router.use(auth);
+
+// These lookups read the current company config and require its tenant context.
+router.get("/config/document-type", getDocumentTypes);
+router.get("/mobile-docs", getMobileDocs);
 
 // Student routes
 router.get("/", getMyDocuments);

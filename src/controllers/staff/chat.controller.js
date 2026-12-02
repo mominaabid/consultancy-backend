@@ -2,6 +2,8 @@
 import db from "../../models/mysql/index.js";
 import rawDb from "../../config/db.js";
 import staffSocketManager from "../../services/socket.service.js";
+import sseManager from "../../utils/sseManager.js";
+import { storeNotification } from "../../utils/notificationHelper.js";
 
 const { StaffMessage } = db;
 
@@ -80,7 +82,36 @@ export async function sendMessage(req, res) {
       });
 
       const fullMessage = { ...created, sender_name: req.user.name, sender_role: req.user.role };
-      staffSocketManager.sendDirectMessage(req.user.id, Number(recipient_id), fullMessage);
+      staffSocketManager.sendDirectMessage(req.user.tenantId, req.user.id, Number(recipient_id), fullMessage);
+
+      const preview = message.trim().slice(0, 100);
+      try {
+        const notification = await storeNotification(
+          Number(recipient_id),
+          "staff_chat_message",
+          `New staff message from ${req.user.name}: ${preview}`,
+          {
+            senderId: Number(req.user.id),
+            senderName: req.user.name,
+            senderRole: req.user.role,
+            preview,
+          },
+        );
+        sseManager.sendToUser(Number(recipient_id), {
+          id: notification.id,
+          type: "staff_chat_message",
+          message: notification.message,
+          metadata: {
+            senderId: Number(req.user.id),
+            senderName: req.user.name,
+            senderRole: req.user.role,
+            preview,
+          },
+        });
+      } catch (notificationError) {
+        // A notification failure should not prevent the chat message from being sent.
+        console.error("Failed to notify staff message recipient:", notificationError);
+      }
 
       return res.status(201).json({ success: true, data: fullMessage });
     }
@@ -101,7 +132,7 @@ export async function sendMessage(req, res) {
       sender_role: req.user.role,
     };
 
-    staffSocketManager.broadcastMessage(chosenChannel, fullMessage);
+    staffSocketManager.broadcastMessage(req.user.tenantId, chosenChannel, fullMessage);
 
     res.status(201).json({ success: true, data: fullMessage });
   } catch (error) {

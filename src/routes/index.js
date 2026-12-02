@@ -32,6 +32,9 @@ import cityRoutes from "./city.routes.js";
 import universityRoutes from "./university.routes.js";
 import { getCounsellorProfile } from "../controllers/counsellor/counsellorProfile.controller.js";
 import StudentApplicationRoutes from "./student/application.routes.js"; // Ensure this import is correct
+import documentVaultRoutes from "./documentVault.routes.js";
+import calendarActivityRoutes from "./calendarActivity.routes.js";
+import { tenantContext } from "../middleware/auth.middleware.js";
 // ADD THESE ROUTES
 
 // ❌ REMOVE THIS LINE if it exists
@@ -40,8 +43,8 @@ import StudentApplicationRoutes from "./student/application.routes.js"; // Ensur
 const router = Router();
 
 // --- 1. Public Routes ---
-router.use("/public/queries", publicOnlineQueryRoutes); // ✅ Website Apply Now form (no auth)
-router.use("/public/leads", publicLeadRoutes); // ✅ Website lead form (no auth)  — DEPRECATED alias, ab online query banata hai
+router.use("/public/queries", tenantContext, publicOnlineQueryRoutes); // Website Apply Now form
+router.use("/public/leads", tenantContext, publicLeadRoutes); // Public website lead form
 router.use("/countries", countryRoutes);
 router.use("/cities", cityRoutes);
 router.use("/universities", universityRoutes);
@@ -50,6 +53,8 @@ router.use("/auth", authRoutes);
 router.use("/chat", chatRoutes);
 router.use("/chatbot", chatbotRoutes);
 router.use("/sse", sseRoutes);
+router.use("/", documentVaultRoutes);
+router.use("/activities", calendarActivityRoutes);
 
 // --- 2. Student Routes ---
 router.use("/student/documents", studentDocumentRoutes);

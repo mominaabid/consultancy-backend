@@ -1,5 +1,5 @@
 {
-  "name": "educatia-backend",
+  "name": "qubix-backend",
   "version": "1.0.0",
   "type": "module",
   "main": "server.js",
@@ -11,7 +11,6 @@
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@pinecone-database/pinecone": "^9.2.0",
-    "ably": "^2.21.0",
     "bcrypt": "^6.0.0",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
@@ -22,7 +21,6 @@
     "express-rate-limit": "^8.7.5",
     "googleapis": "^173.0.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^9.5.0",
     "multer": "^2.1.1",
     "mysql2": "^3.22.3",
     "nodemailer": "^8.0.5",
@@ -45,5 +43,5 @@
     "url": "https://github.com/mominaabid/consultancy-backend/issues"
   },
   "homepage": "https://github.com/mominaabid/consultancy-backend#readme",
-  "description": ""
+  "description": "QUBIX backend - Manage Better. Grow Faster."
 }

@@ -17,6 +17,12 @@ const formatCurrency = (amount) => {
   }).format(amount);
 };
 
+const formatNotificationRupees = (amount) =>
+  `Rs ${Number(amount || 0).toLocaleString("en-PK", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+
 // ==================== HELPERS ====================
 
 const getCurrentBalance = async (applicationId) => {
@@ -501,7 +507,7 @@ export const createDebitTransaction = async (req, res) => {
     // Notifications
     const { studentName, appReference, userId: studentUserId } = await getStudentAndAppDetails(application_id);
 
-    const message = `Consultancy Fee Added: ${formatCurrency(debit)} for application ${appReference}. Date: ${new Date(date).toLocaleString()}`;
+    const message = `Consultancy Fee Added: ${formatNotificationRupees(debit)} for application ${appReference}. Date: ${new Date(date).toLocaleString()}`;
 
     await storeNotification(studentUserId, "consultancy_fee_added", message, {
       studentName,
@@ -778,7 +784,7 @@ export const createLeadDebitTransaction = async (req, res) => {
     const [accountTx] = await rawDb.query("SELECT * FROM student_accounts WHERE id = ?", [result.insertId]);
 
     if (lead.user_id) {
-      const message = `Fee Added: ${formatCurrency(debit)} for Lead #${lead.id}. Date: ${new Date(date).toLocaleString()}`;
+      const message = `Fee Added: ${formatNotificationRupees(debit)} for Lead #${lead.id}. Date: ${new Date(date).toLocaleString()}`;
       await storeNotification(lead.user_id, "consultancy_fee_added", message, {
         leadId: lead.id, amount: debit, transactionDate: date,
       });

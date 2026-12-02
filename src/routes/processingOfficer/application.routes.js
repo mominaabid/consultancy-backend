@@ -24,7 +24,7 @@ router.get("/applications", getOfficerApplications);
 router.get("/applications/student/:studentId", getStudentApplications);
 router.put("/applications/:applicationId/status", updateApplicationStatusAsCounsellor);
 router.get("/applications/stats", getApplicationStats);
-router.get("/leads/:leadId", getLeadEducation);
+router.get("/leads/:leadId/education", getLeadEducation);
 router.post("/applications", createApplication);
 router.put("/applications/:id/submit", submitApplication);
 router.put("/applications/:id", updateApplication);

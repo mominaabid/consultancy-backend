@@ -130,13 +130,15 @@ export async function createCounsellor(req, res) {
         id: user.id, 
         email: user.email,
         role: 'counsellor',
-        purpose: 'setup' 
+        purpose: 'setup',
+        tenantId: req.tenant.id,
+        companyCode: req.tenant.code,
       },
       process.env.JWT_SECRET,
       { expiresIn: '24h' }
     );
 
-    const setupLink = `${process.env.FRONTEND_URL}/counsellor/setup-password?token=${token}`;
+    const setupLink = `${process.env.FRONTEND_URL}/counsellor/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${token}`;
 
     // ✅ Send email
     await sendCounsellorPasswordSetupEmail({

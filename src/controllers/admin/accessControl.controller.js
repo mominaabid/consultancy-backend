@@ -1,16 +1,13 @@
 import rawDb from "../../config/db.js";
 
 // Canonical module list per role — the source of truth for what CAN be toggled.
-// A role/module pair with no row in the DB defaults to enabled (fail-open for
-// modules not yet explicitly configured).
+// A role/module pair with no row in the DB defaults to enabled.
 const ROLE_MODULES = {
   counsellor: ["dashboard", "leads", "applications", "accounts", "chats"],
   processing_officer: ["dashboard", "applications"],
 };
 
-// ──────────────────────────────────────────────────────────────────────────────
 // GET permissions for a role (admin-only management view)
-// ──────────────────────────────────────────────────────────────────────────────
 export async function getRolePermissions(req, res) {
   try {
     const { role } = req.params;
@@ -24,7 +21,6 @@ export async function getRolePermissions(req, res) {
       [role],
     );
     const stored = new Map(rows.map((r) => [r.module_key, !!r.is_enabled]));
-
     const permissions = modules.map((m) => ({
       module_key: m,
       is_enabled: stored.has(m) ? stored.get(m) : true,
@@ -37,9 +33,7 @@ export async function getRolePermissions(req, res) {
   }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
 // UPDATE permissions for a role (admin-only)
-// ──────────────────────────────────────────────────────────────────────────────
 export async function updateRolePermissions(req, res) {
   try {
     const { role } = req.params;
@@ -48,7 +42,7 @@ export async function updateRolePermissions(req, res) {
       return res.status(400).json({ success: false, message: "Unknown role" });
     }
 
-    const { permissions } = req.body; // { module_key: boolean, ... }
+    const { permissions } = req.body;
     if (!permissions || typeof permissions !== "object") {
       return res.status(400).json({ success: false, message: "permissions object is required" });
     }
@@ -71,9 +65,7 @@ export async function updateRolePermissions(req, res) {
   }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
 // SELF-CHECK — the logged-in user's own module access (any authenticated role)
-// ──────────────────────────────────────────────────────────────────────────────
 export async function getMyModuleAccess(req, res) {
   try {
     const role = req.user.role;
@@ -88,12 +80,10 @@ export async function getMyModuleAccess(req, res) {
       [role],
     );
     const stored = new Map(rows.map((r) => [r.module_key, !!r.is_enabled]));
-
     const permissions = {};
     modules.forEach((m) => {
       permissions[m] = stored.has(m) ? stored.get(m) : true;
     });
-
     res.json({ success: true, data: { role, permissions } });
   } catch (error) {
     console.error("Get my module access error:", error);
@@ -101,22 +91,25 @@ export async function getMyModuleAccess(req, res) {
   }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
 // MIDDLEWARE — block API access to a module if the caller's role has it disabled
-// ──────────────────────────────────────────────────────────────────────────────
 export function requireModule(moduleKey) {
   return async (req, res, next) => {
     try {
       const role = req.user?.role;
-      if (role === "admin") return next(); // admin always has full access
-      if (!ROLE_MODULES[role]) return next(); // role not gated by this system
+      if (role === "admin") return next();
+      if (!ROLE_MODULES[role]) return next();
+      if (!ROLE_MODULES[role].includes(moduleKey)) {
+        return res.status(403).json({
+          success: false,
+          message: `Access to "${moduleKey}" is not available for your role.`,
+        });
+      }
 
       const [rows] = await rawDb.query(
         "SELECT is_enabled FROM role_module_permissions WHERE role = ? AND module_key = ?",
         [role, moduleKey],
       );
       const isEnabled = rows.length > 0 ? !!rows[0].is_enabled : true;
-
       if (!isEnabled) {
         return res.status(403).json({
           success: false,

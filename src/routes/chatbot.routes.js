@@ -1,6 +1,6 @@
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
-import auth from "../middleware/auth.middleware.js";
+import auth, { tenantContext } from "../middleware/auth.middleware.js";
 import role from "../middleware/role.middleware.js";
 import { answerQuestion, getChatbotManagementStatus, initializePineconeIndex, requestChatbotIndexingPause, retryFailedChatbotIndexing, runChatbotIndexing } from "../services/chatbot.service.js";
 import db from "../config/db.js";
@@ -18,7 +18,7 @@ function cleanPublicReply(value) {
 }
 
 // Public, read-only catalog for the chatbot assessment destination selector.
-router.get("/catalog/countries", chatLimiter, async (_req, res) => {
+router.get("/catalog/countries", tenantContext, chatLimiter, async (_req, res) => {
   try {
     const [[rows], [cityRows]] = await Promise.all([
       db.query("SELECT id, name FROM countries WHERE is_active = 1 AND is_deleted = 0 ORDER BY name"),
@@ -33,7 +33,7 @@ router.get("/catalog/countries", chatLimiter, async (_req, res) => {
   }
 });
 
-router.post("/chat", chatLimiter, async (req, res) => {
+router.post("/chat", tenantContext, chatLimiter, async (req, res) => {
   const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
   const history = Array.isArray(req.body?.history) ? req.body.history : [];
   if (!message || message.length > 2000) return res.status(400).json({ success: false, message: "Message is required and must be no more than 2000 characters." });

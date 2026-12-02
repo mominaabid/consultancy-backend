@@ -1,7 +1,7 @@
 import rawDb from "../../config/db.js";
-import { uploadFile } from "../../services/fileUpload.service.js";
-import { storeNotification } from "../../utils/notificationHelper.js";
-import sseManager from "../../utils/sseManager.js";
+import { uploadVaultFile } from "../../services/fileUpload.service.js";
+import { validateVaultFile } from "../../services/documentVaultRules.js";
+import { notifyDocumentUploaded } from "../../services/documentNotification.service.js";
 
 // ✅ Helper: resolve the logged-in student's lead record
 async function getLeadForUser(userId) {
@@ -81,7 +81,9 @@ export const getMyApplications = async (req, res) => {
           )
           FROM student_documents d
           LEFT JOIN config_values dcv ON d.doc_value = dcv.id
-          WHERE d.application_id = a.id AND d.is_deleted = 0
+          WHERE (d.application_id = a.id OR EXISTS (
+            SELECT 1 FROM application_document_links adl WHERE adl.application_id = a.id AND adl.document_id = d.id
+          )) AND d.is_deleted = 0
           ), JSON_ARRAY()
         ) AS documents
       FROM applications a
@@ -168,9 +170,11 @@ export const getMyDocuments = async (req, res) => {
          d.uploaded_by
        FROM student_documents d
        LEFT JOIN config_values dcv ON d.doc_value = dcv.id
-       WHERE d.application_id = ? AND d.is_deleted = 0
+       WHERE (d.application_id = ? OR EXISTS (
+         SELECT 1 FROM application_document_links adl WHERE adl.application_id=? AND adl.document_id=d.id
+       )) AND d.is_deleted = 0
        ORDER BY d.created_at DESC`,
-      [application_id]
+      [application_id, application_id]
     );
 
     res.json({ success: true, documents: docs || [] });
@@ -194,6 +198,8 @@ export const uploadDocument = async (req, res) => {
     if (!file) {
       return res.status(400).json({ success: false, message: "No file uploaded" });
     }
+    const fileError = validateVaultFile(file, false);
+    if (fileError) return res.status(400).json({ success: false, message: fileError });
     if (!application_id) {
       return res.status(400).json({ success: false, message: "application_id is required" });
     }
@@ -234,17 +240,38 @@ export const uploadDocument = async (req, res) => {
 
     const docValueId = configRows[0].id;
 
-    const { fileUrl } = await uploadFile(file, lead.id, doc_type);
+    const [activeVaultDocs] = await rawDb.query(
+      `SELECT d.id, cv.name FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
+       WHERE LOWER(TRIM(d.student_email))=LOWER(TRIM(?)) AND d.doc_value=? AND d.is_deleted=0
+        AND LOWER(d.status) NOT IN ('rejected') LIMIT 1`,
+      [lead.email, docValueId],
+    );
+    if (activeVaultDocs?.[0]) {
+      return res.status(409).json({ success: false, message: `Remove the previous ${activeVaultDocs[0].name || doc_type} first, then add the new one.` });
+    }
+
+    const { fileUrl, fileMime, fileSize, originalName } = await uploadVaultFile(file, lead.email, doc_type);
 
     // ✅ Student uploads go in as 'pending' — NOT auto-verified like counsellor uploads
     const [result] = await rawDb.query(
       `INSERT INTO student_documents
-        (student_id, application_id, doc_value, file_path, status, uploaded_by, uploaded_by_id, notes, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'pending', 'student', ?, ?, NOW(), NOW())`,
-      [lead.id, parseInt(application_id), docValueId, fileUrl, userId, notes || null]
+        (student_id, student_email, application_id, doc_value, file_path, original_file_name, mime_type, size_bytes,
+         status, uploaded_by, uploaded_by_id, uploaded_by_role, notes, created_at, updated_at)
+       VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, 'pending', 'student', ?, 'student', ?, NOW(), NOW())`,
+      [lead.id, lead.email, parseInt(application_id), docValueId, fileUrl, originalName, fileMime, fileSize, userId, notes || null]
     );
 
     const documentId = result.insertId;
+    await rawDb.query(
+      `INSERT IGNORE INTO application_document_links (application_id, document_id, attached_by, attached_by_role)
+       VALUES (?, ?, ?, 'student')`,
+      [parseInt(application_id), documentId, userId],
+    );
+    await rawDb.query(
+      `INSERT INTO document_audit_logs (document_id, student_email, application_id, action, user_id, user_role, details)
+       VALUES (?, LOWER(TRIM(?)), ?, 'upload', ?, 'student', JSON_OBJECT('documentType', ?))`,
+      [documentId, lead.email, parseInt(application_id), userId, doc_type],
+    );
 
     await rawDb.query(
       `INSERT INTO lead_activity_logs
@@ -253,35 +280,14 @@ export const uploadDocument = async (req, res) => {
       [lead.id, `Student uploaded ${doc_type} document`, userId]
     );
 
-    // ✅ Notify assigned counsellor (best-effort)
-    if (lead.counsellor_id) {
-      try {
-        const [counsellorRows] = await rawDb.query(
-          "SELECT user_id FROM counsellors WHERE id = ? AND is_deleted = 0",
-          [lead.counsellor_id]
-        );
-        const counsellorUserId = counsellorRows?.[0]?.user_id;
-        if (counsellorUserId) {
-          const message = `${lead.name} uploaded a new document (${doc_type}) for review.`;
-          sseManager.sendToUser(counsellorUserId, {
-            type: "document_uploaded_by_student",
-            documentId,
-            applicationId: parseInt(application_id),
-            message,
-            timestamp: new Date().toISOString(),
-          });
-          await storeNotification(counsellorUserId, "document_uploaded_by_student", message, {
-            documentId,
-            applicationId: parseInt(application_id),
-            docType: doc_type,
-            studentId: lead.id,
-            studentName: lead.name,
-          });
-        }
-      } catch (notifyErr) {
-        console.error("Failed to notify counsellor of student upload:", notifyErr);
-      }
-    }
+    await notifyDocumentUploaded({
+      lead,
+      applicationId: parseInt(application_id),
+      documentId,
+      docType: doc_type,
+      uploaderRole: req.user.role,
+      uploaderName: req.user.name || lead.name,
+    });
 
     const [docRows] = await rawDb.query(
       "SELECT * FROM student_documents WHERE id = ?",

@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -91,6 +92,38 @@ export const uploadFile = async (file, studentId, docType) => {
   }
 };
 
+// Vault files are grouped by a one-way digest of the normalized email. This
+// preserves per-student storage organization without exposing addresses in paths.
+export const uploadVaultFile = async (file, studentEmail, docType) => {
+  try {
+    const emailHash = crypto
+      .createHash("sha256")
+      .update(String(studentEmail || "").trim().toLowerCase())
+      .digest("hex");
+    const timestamp = Date.now();
+    const randomStr = Math.random().toString(36).substring(7);
+    const ext = path.extname(file.originalname);
+    const filename = `${sanitizeFilePart(docType)}_${timestamp}_${randomStr}${ext}`;
+    const relativeDirectory = path.join("documents", `student_${emailHash}`);
+    const directory = path.join(UPLOADS_DIR, relativeDirectory);
+    fs.mkdirSync(directory, { recursive: true });
+    const filepath = path.join(directory, filename);
+    writeUploadedFile(file, filepath);
+    const fileKey = path.posix.join(`student_${emailHash}`, filename);
+    return {
+      fileUrl: `${getPublicBaseUrl()}/uploads/documents/${fileKey}`,
+      fileKey,
+      fileSize: file.size,
+      fileMime: file.mimetype,
+      originalName: file.originalname,
+      filePath: filepath,
+    };
+  } catch (error) {
+    console.error("Vault file upload error:", error);
+    throw new Error("Failed to upload file");
+  }
+};
+
 export const uploadPaymentProof = async (file, userId, paymentId) => {
   try {
     const timestamp = Date.now();
@@ -122,7 +155,8 @@ export const uploadPaymentProof = async (file, userId, paymentId) => {
 export const deleteFile = async (fileKey, type = "document") => {
   try {
     const directory = type === "payment" ? PAYMENTS_DIR : DOCUMENTS_DIR;
-    const filepath = path.join(directory, fileKey);
+    const filepath = path.resolve(directory, String(fileKey || "").replace(/^[/\\]+/, ""));
+    if (!filepath.startsWith(path.resolve(directory) + path.sep)) return;
 
     if (fs.existsSync(filepath)) {
       fs.unlinkSync(filepath);

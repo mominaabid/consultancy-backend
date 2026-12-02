@@ -1,5 +1,5 @@
 // src/routes/public/onlineQuery.routes.js
-// Public (no-auth) route used by the Educatia website "Apply Now" form.
+// Public (no-auth) route used by the Qubix website "Apply Now" form.
 import { Router } from "express";
 import { createOnlineQuery } from "../../controllers/onlineQuery.controller.js";
 

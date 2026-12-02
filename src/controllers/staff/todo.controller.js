@@ -70,7 +70,7 @@ export async function createTodo(req, res) {
       sseManager.sendToUser(assigned_to.toString(), { type: "todo_assigned", message, todoId: todo.id });
     }
 
-    staffSocketManager.broadcastTodoEvent("created", todo);
+    staffSocketManager.broadcastTodoEvent(req.user.tenantId, "created", todo);
     res.status(201).json({ success: true, todo });
   } catch (error) {
     console.error("createTodo error:", error);
@@ -103,7 +103,7 @@ export async function updateTodo(req, res) {
     await StaffTodo.update(updateData, { where: { id } });
     const updated = await StaffTodo.findByPk(id);
 
-    staffSocketManager.broadcastTodoEvent("updated", updated);
+    staffSocketManager.broadcastTodoEvent(req.user.tenantId, "updated", updated);
     res.json({ success: true, todo: updated });
   } catch (error) {
     console.error("updateTodo error:", error);
@@ -128,7 +128,7 @@ export async function deleteTodo(req, res) {
       });
     }
     await StaffTodo.update({ is_deleted: 1 }, { where: { id } });
-    staffSocketManager.broadcastTodoEvent("deleted", { id: Number(id) });
+    staffSocketManager.broadcastTodoEvent(req.user.tenantId, "deleted", { id: Number(id) });
     res.json({ success: true, message: "Todo deleted" });
   } catch (error) {
     console.error("deleteTodo error:", error);

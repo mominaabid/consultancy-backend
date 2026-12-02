@@ -1,5 +1,5 @@
 // src/routes/public/lead.routes.js
-// Public (no-auth) routes used by the Educatia website.
+// Public (no-auth) routes used by the Qubix website.
 //
 // ⚠️ DEPRECATED: POST /api/v1/public/leads ab lead NAHI banata.
 // Website submissions ab Online Queries me jati hain, aur admin portal par

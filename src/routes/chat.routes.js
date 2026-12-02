@@ -11,7 +11,6 @@ import {
 } from '../controllers/chat.controller.js';
 import auth from '../middleware/auth.middleware.js';
 import role from '../middleware/role.middleware.js';
-import { generateAblyToken } from '../services/ably.service.js';
 import { requireModule } from '../controllers/admin/accessControl.controller.js';
 const router = Router();
 
@@ -25,7 +24,6 @@ router.post('/conversations/start',       startConversation);
 router.put('/messages/read/:conversationId', markAsRead);
 router.post('/messages/send',                  sendMessage);     
 router.post('/typing',                         sendTyping);       
-router.get('/token',                           generateAblyToken);
 router.post('/sync', syncConversations); 
 router.get('/admin/conversations', role('admin'), getAllConversations);
 export default router;

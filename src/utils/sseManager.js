@@ -1,9 +1,13 @@
+import { getTenantContext } from "../config/tenantContext.js";
+
 class SSEManager {
   constructor() {
     this.clients = new Map();
   }
 
   addClient(userId, role, res, req) {
+    const tenantId = getTenantContext()?.id;
+    if (!tenantId) throw new Error("Tenant context is required for notifications");
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
@@ -16,48 +20,69 @@ class SSEManager {
       `data: ${JSON.stringify({ type: "connected", userId, role })}\n\n`,
     );
 
-    const client = { userId, role, res };
-    this.clients.set(userId.toString(), client);
+    const scopedId = `${tenantId}:${userId}`;
+    const client = { userId, role, res, tenantId };
+    const userClients = this.clients.get(scopedId) || new Set();
+    userClients.add(client);
+    this.clients.set(scopedId, userClients);
 
     if (req) {
       req.on("close", () => {
-        this.removeClient(userId);
+        this.removeClient(userId, tenantId, client);
       });
     }
 
     return client;
   }
 
-  removeClient(userId) {
-    this.clients.delete(userId.toString());
+  removeClient(userId, tenantId = getTenantContext()?.id, clientToRemove = null) {
+    if (!tenantId) return;
+    const scopedId = `${tenantId}:${userId}`;
+    const userClients = this.clients.get(scopedId);
+    if (!userClients) return;
+    if (clientToRemove) userClients.delete(clientToRemove);
+    else userClients.clear();
+    if (userClients.size === 0) this.clients.delete(scopedId);
   }
 
   sendToUser(userId, event) {
-    const client = this.clients.get(userId.toString());
-    if (client && client.res && !client.res.writableEnded) {
+    const tenantId = getTenantContext()?.id;
+    if (!tenantId) return false;
+    const scopedId = `${tenantId}:${userId}`;
+    const userClients = this.clients.get(scopedId);
+    if (!userClients?.size) return false;
+    let sent = false;
+    for (const client of [...userClients]) {
+      if (!client.res || client.res.writableEnded || client.res.destroyed) {
+        this.removeClient(userId, tenantId, client);
+        continue;
+      }
       try {
         client.res.write(`data: ${JSON.stringify(event)}\n\n`);
-        return true;
+        sent = true;
       } catch (err) {
         console.error(`Error sending to user ${userId}:`, err);
-        this.removeClient(userId);
-        return false;
+        this.removeClient(userId, tenantId, client);
       }
-    } else {
-      return false;
     }
+    return sent;
   }
 
   sendToRole(role, event) {
+    const tenantId = getTenantContext()?.id;
+    if (!tenantId) return 0;
     let sent = 0;
-    for (const [userId, client] of this.clients) {
-      if (client.role === role) {
+    for (const clients of this.clients.values()) {
+      for (const client of [...clients]) {
+        if (client.tenantId !== tenantId || client.role !== role) continue;
         try {
-          client.res.write(`data: ${JSON.stringify(event)}\n\n`);
-          sent++;
+          if (!client.res.writableEnded && !client.res.destroyed) {
+            client.res.write(`data: ${JSON.stringify(event)}\n\n`);
+            sent++;
+          }
         } catch (err) {
-          console.error(`Error sending to user ${userId}:`, err);
-          this.removeClient(userId);
+          console.error(`Error sending to user ${client.userId}:`, err);
+          this.removeClient(client.userId, tenantId, client);
         }
       }
     }
@@ -65,25 +90,34 @@ class SSEManager {
   }
 
   sendToAll(event) {
+    const tenantId = getTenantContext()?.id;
+    if (!tenantId) return 0;
     let sent = 0;
-    for (const [userId, client] of this.clients) {
-      try {
-        client.res.write(`data: ${JSON.stringify(event)}\n\n`);
-        sent++;
-      } catch (err) {
-        console.error(`Error sending to user ${userId}:`, err);
-        this.removeClient(userId);
+    for (const clients of this.clients.values()) {
+      for (const client of [...clients]) {
+        if (client.tenantId !== tenantId) continue;
+        try {
+          if (!client.res.writableEnded && !client.res.destroyed) {
+            client.res.write(`data: ${JSON.stringify(event)}\n\n`);
+            sent++;
+          }
+        } catch (err) {
+          console.error(`Error sending to user ${client.userId}:`, err);
+          this.removeClient(client.userId, tenantId, client);
+        }
       }
     }
     return sent;
   }
 
   getConnectedCount() {
-    return this.clients.size;
+    const tenantId = getTenantContext()?.id;
+    return [...this.clients.values()].reduce((count, clients) => count + [...clients].filter((client) => client.tenantId === tenantId).length, 0);
   }
 
   getConnectedUsers() {
-    return Array.from(this.clients.keys());
+    const tenantId = getTenantContext()?.id;
+    return [...new Set([...this.clients.values()].flatMap((clients) => [...clients].filter((client) => client.tenantId === tenantId).map((client) => String(client.userId))))];
   }
 }
 

@@ -18,6 +18,16 @@ import {
   sendNoteAddedEmail,
   sendPasswordSetupEmail,
 } from "../../services/email.service.js";
+
+const isTodayOrFutureDate = (value) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  const parsed = new Date(year, month - 1, day);
+  if (parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) return false;
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  return value >= today;
+};
 import {
   APPLICATION_STATUSES,
   APPLICATION_STATUS_DATE_MAP,
@@ -30,12 +40,11 @@ const { Application, Lead, User, Document, AccountTransaction } = db;
 import { storeNotification } from "../../utils/notificationHelper.js";
 
 // ---------- Helper functions ----------
-const formatCurrency = (amount) => {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-  }).format(amount);
-};
+const formatNotificationRupees = (amount) =>
+  `Rs ${Number(amount || 0).toLocaleString("en-PK", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 
 async function getStudentAndAppDetails(applicationId) {
   // Application is backed by the project's lightweight BaseModel, which does
@@ -224,7 +233,7 @@ export const getStudentsWithApplications = async (req, res) => {
 
 
     const baseQuery = `
-      SELECT 
+      SELECT
         l.id,
         l.user_id,
         l.name,
@@ -280,7 +289,9 @@ export const getStudentsWithApplications = async (req, res) => {
                   ), JSON_ARRAY()
                 ) FROM student_documents d 
                 LEFT JOIN config_values dcv ON d.doc_value = dcv.id
-                WHERE d.application_id = a.id AND d.is_deleted = 0
+                WHERE (d.application_id = a.id OR EXISTS (
+                  SELECT 1 FROM application_document_links adl WHERE adl.application_id=a.id AND adl.document_id=d.id
+                )) AND d.is_deleted = 0
               )
             )
           ), JSON_ARRAY()
@@ -386,24 +397,57 @@ export const getOfficerApplications = async (req, res) => {
     }
 
     const baseQuery = `
+      WITH officer_students AS (
+        SELECT
+          assigned_app.lead_id,
+          assigned_app.user_id,
+          LOWER(TRIM(COALESCE(NULLIF(assigned_app_lead.email, ''), assigned_app_user.email))) AS email
+        FROM applications assigned_app
+        LEFT JOIN leads assigned_app_lead ON assigned_app_lead.id = assigned_app.lead_id AND assigned_app_lead.is_deleted = 0
+        LEFT JOIN users assigned_app_user ON assigned_app_user.id = assigned_app.user_id AND assigned_app_user.is_deleted = 0
+        WHERE assigned_app.is_deleted = 0 AND assigned_app.processing_officer_id = ?
+
+        UNION
+
+        SELECT
+          assigned_lead.id AS lead_id,
+          assigned_lead.user_id,
+          LOWER(TRIM(COALESCE(NULLIF(assigned_lead.email, ''), assigned_user.email))) AS email
+        FROM leads assigned_lead
+        LEFT JOIN users assigned_user ON assigned_user.id = assigned_lead.user_id AND assigned_user.is_deleted = 0
+        WHERE assigned_lead.is_deleted = 0 AND assigned_lead.assigned_processing_officer_id = ?
+      )
       SELECT
         a.id, a.lead_id, a.user_id, a.status, a.deadline, a.consultancy_fee,
         a.counsellor_notes, a.created_at,
         a.country_id, a.city_id, a.university_id, a.course_id, a.processing_officer_id,
-        l.name AS student_name, l.email AS student_email, l.phone AS student_phone,
+        COALESCE(NULLIF(l.name, ''), student_user.name) AS student_name,
+        COALESCE(NULLIF(l.email, ''), student_user.email) AS student_email,
+        l.phone AS student_phone,
         u.name AS university_name,
         cv.name AS course_name,
         c.name AS country_name
       FROM applications a
       LEFT JOIN leads l ON a.lead_id = l.id
+      LEFT JOIN users student_user ON student_user.id = a.user_id AND student_user.is_deleted = 0
       LEFT JOIN universities u ON a.university_id = u.id
       LEFT JOIN config_values cv ON a.course_id = cv.id
       LEFT JOIN countries c ON a.country_id = c.id
       WHERE a.is_deleted = 0
-        ${isAdmin ? "" : "AND a.processing_officer_id = ?"}
+        ${isAdmin ? "" : `AND EXISTS (
+          SELECT 1
+          FROM officer_students assigned_student
+          WHERE (assigned_student.lead_id IS NOT NULL AND assigned_student.lead_id = a.lead_id)
+             OR (assigned_student.user_id IS NOT NULL AND (
+                  assigned_student.user_id = a.user_id
+                  OR assigned_student.user_id = l.user_id
+             ))
+             OR (assigned_student.email IS NOT NULL AND assigned_student.email <> '' AND
+                 assigned_student.email = LOWER(TRIM(COALESCE(NULLIF(l.email, ''), student_user.email))))
+        )`}
       ORDER BY a.created_at DESC
     `;
-    const queryParams = isAdmin ? [] : [officerId];
+    const queryParams = isAdmin ? [null, null] : [officerId, officerId];
     const [applications] = await rawDb.query(baseQuery, queryParams);
 
     res.json({ success: true, applications: applications || [], count: applications?.length || 0 });
@@ -605,11 +649,11 @@ export const createApplication = async (req, res) => {
         // failed that (it isn't a JWT at all), reporting "Invalid or
         // expired token" on the very first click every time.
         const token = jwt.sign(
-          { id: student.id, email: student.email, role: "student", purpose: "setup" },
+          { id: student.id, email: student.email, role: "student", purpose: "setup", tenantId: req.tenant.id, companyCode: req.tenant.code },
           process.env.JWT_SECRET,
           { expiresIn: "24h" },
         );
-        const setupLink = `${process.env.FRONTEND_URL}/setup-password?token=${token}`;
+        const setupLink = `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${token}`;
         await sendPasswordSetupEmail({
           name: new_student.name,
           email: new_student.email,
@@ -650,30 +694,28 @@ export const createApplication = async (req, res) => {
     }
     let creatingOfficerId = null;
     if (!isAdmin) {
-      // Only a processing officer (never a counsellor) can create an application,
-      // and only for a lead that's converted, ready, and assigned to them.
-      const [officerRows] = await rawDb.query(
-        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
-        [requesterId]
-      );
-      creatingOfficerId = officerRows?.[0]?.id || null;
-
-      if (lead.status !== "converted") {
-        return res.status(400).json({
-          success: false,
-          message: "Lead must be converted before an application can be created.",
-        });
-      }
-      if (!lead.is_ready_for_application) {
-        return res.status(400).json({
-          success: false,
-          message: "Lead has not been marked ready for application.",
-        });
-      }
-      if (!creatingOfficerId || lead.assigned_processing_officer_id !== creatingOfficerId) {
-        return res
-          .status(403)
-          .json({ success: false, message: "This lead is not assigned to you." });
+      if (req.user?.role === "processing_officer") {
+        // Officers may create an application for any stage, provided the lead
+        // is assigned to them. Stage/readiness flags are not prerequisites.
+        const [officerRows] = await rawDb.query(
+          "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+          [requesterId]
+        );
+        creatingOfficerId = officerRows?.[0]?.id || null;
+        if (!creatingOfficerId || Number(lead.assigned_processing_officer_id) !== Number(creatingOfficerId)) {
+          return res.status(403).json({ success: false, message: "This lead is not assigned to you." });
+        }
+      } else if (req.user?.role === "counsellor") {
+        const [counsellorRows] = await rawDb.query(
+          "SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+          [requesterId]
+        );
+        if (!counsellorRows?.[0] || Number(lead.counsellor_id) !== Number(counsellorRows[0].id)) {
+          return res.status(403).json({ success: false, message: "This lead is not assigned to you." });
+        }
+        creatingOfficerId = lead.assigned_processing_officer_id || null;
+      } else if (!isAdmin) {
+        return res.status(403).json({ success: false, message: "You are not allowed to create applications." });
       }
     } else {
       creatingOfficerId = lead.assigned_processing_officer_id || null;
@@ -713,14 +755,14 @@ export const createApplication = async (req, res) => {
       if (student.password_hash === "PENDING_SETUP" && Number(student.is_active) === 0) {
         try {
           const setupToken = jwt.sign(
-            { id: student.id, email: student.email, role: "student", purpose: "setup" },
+            { id: student.id, email: student.email, role: "student", purpose: "setup", tenantId: req.tenant.id, companyCode: req.tenant.code },
             process.env.JWT_SECRET,
             { expiresIn: "24h" },
           );
           await sendPasswordSetupEmail({
             name: student.name || lead.name,
             email: student.email,
-            setupLink: `${process.env.FRONTEND_URL}/setup-password?token=${setupToken}`,
+            setupLink: `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${setupToken}`,
           });
         } catch (emailError) {
           // Account/application creation should still succeed if mail delivery
@@ -769,7 +811,7 @@ const universityRow = await db.University.findByPk(application.university_id, {
         const transactionDate = new Date().toISOString();
         const feeAmount = feeNum;
 
-        const message = `Consultancy Fee Added: ${formatCurrency(feeAmount)} for application ${appReference}. Date: ${new Date(transactionDate).toLocaleString()}`;
+        const message = `Consultancy Fee Added: ${formatNotificationRupees(feeAmount)} for application ${appReference}. Date: ${new Date(transactionDate).toLocaleString()}`;
 
         await storeNotification(userId, "consultancy_fee_added", message, {
           studentName,
@@ -842,6 +884,32 @@ const universityRow = await db.University.findByPk(application.university_id, {
       performedByName: req.user.name,
     });
 
+    // Keep lead-level Notes and Logs in sync when an application is created
+    // from the lead's action menu. The application timeline above remains the
+    // canonical application log; these entries make the event visible from
+    // the lead record as well.
+    if (lead?.id) {
+      const leadApplicationNote = `Application created: ${universityName} (${finalCourseName}) · Application #${application.id}`;
+      await logActivity({
+        leadId: lead.id,
+        actionType: "application_created",
+        note: leadApplicationNote,
+        metadata: JSON.stringify({ applicationId: application.id, university: universityName, course: finalCourseName }),
+        performedBy: requesterId,
+        performedByRole: req.user.role,
+        performedByName: req.user.name,
+      });
+      await logActivity({
+        leadId: lead.id,
+        actionType: "note_added",
+        note: `[Application] ${leadApplicationNote}`,
+        metadata: JSON.stringify({ applicationId: application.id }),
+        performedBy: requesterId,
+        performedByRole: req.user.role,
+        performedByName: req.user.name,
+      });
+    }
+
     const student = await User.findByPk(lead.user_id, {
       attributes: ["id", "name", "email"],
     });
@@ -871,10 +939,11 @@ const universityRow = await db.University.findByPk(application.university_id, {
       });
 
       for (const admin of admins) {
-        await storeNotification(
+        const adminMessage = `${req.user.name} added an application for student ${lead.name} to ${universityName} (${finalCourseName}).`;
+        const adminNotification = await storeNotification(
           admin.id,
      "counsellor_added_application",
-          `${req.user.name} added an application for student ${lead.name} to ${universityName} (${finalCourseName}).`,
+          adminMessage,
           {
             applicationId: application.id,
             counsellorId: req.user.id,
@@ -885,6 +954,20 @@ const universityRow = await db.University.findByPk(application.university_id, {
             course: finalCourseName,
           },
         );
+        sseManager.sendToUser(admin.id.toString(), {
+          id: adminNotification.id,
+          type: "counsellor_added_application",
+          message: adminMessage,
+          metadata: {
+            applicationId: application.id,
+            counsellorId: req.user.id,
+            counsellorName: req.user.name,
+            studentId: lead.id,
+            studentName: lead.name,
+            university: universityName,
+            course: finalCourseName,
+          },
+        });
       }
     }
     } catch (notifErr) {
@@ -1279,10 +1362,7 @@ export const submitApplication = async (req, res) => {
       return res.status(404).json({ success: false, message: "Application not found." });
     }
 
-    if (req.user.role !== "admin") {
-      if (req.user.role !== "processing_officer") {
-        return res.status(403).json({ success: false, message: "Only an admin or assigned processing officer can submit this application." });
-      }
+    if (req.user.role === "processing_officer") {
       const [officerRows] = await rawDb.query(
         "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
         [req.user.id],
@@ -1290,6 +1370,24 @@ export const submitApplication = async (req, res) => {
       if (!officerRows?.[0]?.id || Number(application.processing_officer_id) !== Number(officerRows[0].id)) {
         return res.status(403).json({ success: false, message: "This application is not assigned to you." });
       }
+    } else if (req.user.role === "counsellor") {
+      const [counsellorRows] = await rawDb.query(
+        "SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [req.user.id],
+      );
+      const counsellorId = counsellorRows?.[0]?.id;
+      let leadRows = [];
+      if (counsellorId) {
+        [leadRows] = await rawDb.query(
+          "SELECT id FROM leads WHERE user_id = ? AND counsellor_id = ? AND is_deleted = 0 LIMIT 1",
+          [application.user_id, counsellorId],
+        );
+      }
+      if (!leadRows?.length) {
+        return res.status(403).json({ success: false, message: "This application does not belong to a lead assigned to you." });
+      }
+    } else if (req.user.role !== "admin") {
+      return res.status(403).json({ success: false, message: "You are not allowed to submit this application." });
     }
 
     if (application.status !== "application in progress") {
@@ -1373,10 +1471,17 @@ export const submitApplication = async (req, res) => {
 export const addApplicationNote = async (req, res) => {
   try {
     const { id } = req.params;
-    const { note } = req.body;
+    const { note, activity } = req.body;
 
     if (!note || !note.trim()) {
       return res.status(400).json({ success: false, message: "Note is required." });
+    }
+    if (activity?.enabled) {
+      const title = String(activity.title || "").trim();
+      const date = String(activity.date || "");
+      if (!title || title.length > 150 || !isTodayOrFutureDate(date)) {
+        return res.status(400).json({ success: false, message: "Activity title and today or a future date are required." });
+      }
     }
 
     const application = await Application.findByPk(id);
@@ -1421,6 +1526,37 @@ export const addApplicationNote = async (req, res) => {
       performedByRole: req.user.role,
       performedByName: req.user.name,
     });
+
+    if (activity?.enabled) {
+      const title = String(activity.title || "").trim();
+      const date = String(activity.date || "");
+      const [leadRows] = await rawDb.query(
+        "SELECT id FROM leads WHERE user_id = ? AND is_deleted = 0 ORDER BY id DESC LIMIT 1",
+        [application.user_id],
+      );
+      const leadId = leadRows?.[0]?.id || null;
+      await rawDb.query(
+        `INSERT INTO calendar_activities (title, description, activity_date, lead_id, created_by, created_by_name)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [title, "", date, leadId, req.user.id, req.user.name || "Staff"],
+      );
+      await logApplicationActivity({
+        applicationId: application.id,
+        studentId: application.user_id,
+        actionType: "activity_created",
+        note: `Created activity: ${title} (${date})`,
+        performedBy: req.user.id,
+        performedByRole: req.user.role,
+        performedByName: req.user.name,
+      });
+      if (leadId) {
+        await rawDb.query(
+          `INSERT INTO lead_activity_logs (lead_id, action_type, note, user_id, created_at, updated_at)
+           VALUES (?, 'activity_created', ?, ?, NOW(), NOW())`,
+          [leadId, `Created activity: ${title} (${date})`, req.user.id],
+        );
+      }
+    }
 
     const noteStudentRow = await User.findByPk(application.user_id, { attributes: ["name"] });
     const noteStudentName = noteStudentRow?.name || "Student";

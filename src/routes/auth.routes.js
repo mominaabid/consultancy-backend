@@ -15,25 +15,25 @@ import {
     verifyPasswordResetToken,
     resetPassword,
 } from "../controllers/auth.controller.js";
-import auth from "../middleware/auth.middleware.js";
+import auth, { tenantContext } from "../middleware/auth.middleware.js";
 
 const router = Router();
 
 router.post("/login", login);
-router.post("/forgot-password", requestPasswordReset);
-router.get("/verify-password-reset-token", verifyPasswordResetToken);
-router.post("/reset-password", resetPassword);
+router.post("/forgot-password", tenantContext, requestPasswordReset);
+router.get("/verify-password-reset-token", tenantContext, verifyPasswordResetToken);
+router.post("/reset-password", tenantContext, resetPassword);
 router.get("/me", auth, getMe);
-router.get("/verify-setup-token", verifySetupToken);
-router.post("/setup-password", setupPassword);
+router.get("/verify-setup-token", tenantContext, verifySetupToken);
+router.post("/setup-password", tenantContext, setupPassword);
 
 router.post("/counsellor/login", counsellorLogin);
-router.get("/counsellor/verify-setup-token", verifyCounsellorSetupToken);
-router.post("/counsellor/setup-password", setupCounsellorPassword);
+router.get("/counsellor/verify-setup-token", tenantContext, verifyCounsellorSetupToken);
+router.post("/counsellor/setup-password", tenantContext, setupCounsellorPassword);
 
 router.post("/processing-officer/login", processingOfficerLogin);
-router.get("/processing-officer/verify-setup-token", verifyProcessingOfficerSetupToken);
-router.post("/processing-officer/setup-password", setupProcessingOfficerPassword);
+router.get("/processing-officer/verify-setup-token", tenantContext, verifyProcessingOfficerSetupToken);
+router.post("/processing-officer/setup-password", tenantContext, setupProcessingOfficerPassword);
 
 router.get("/debug-token", auth, (req, res) => {
     res.json({

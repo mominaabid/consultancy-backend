@@ -1,681 +1,348 @@
-import Conversation from "../models/mongo/Conversation.js";
-import Message from "../models/mongo/Message.js";
-import { publishToChannel } from "../services/ably.service.js";
 import { sendChatNotificationEmail } from "../services/email.service.js";
 import sseManager from "../utils/sseManager.js";
-import db from "../models/mysql/index.js";
-import { Op } from "sequelize";
 import { storeNotification } from "../utils/notificationHelper.js";
 import rawDb from "../config/db.js";
+import chatSocketManager from "../services/socket.service.js";
 
-const { Lead, User } = db;
-
-// Helper: Get counsellor ID from user ID
 async function getCounsellorId(userId) {
-  const [counsellorRecord] = await rawDb.query(
-    'SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0',
-    [userId]
+  const [rows] = await rawDb.query(
+    "SELECT id FROM counsellors WHERE user_id = ? AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1",
+    [userId],
   );
-  return counsellorRecord && counsellorRecord.length > 0 ? counsellorRecord[0].id : null;
+  return rows[0]?.id ?? null;
 }
 
-// Helper: Get user ID from counsellor ID
 async function getUserIdFromCounsellorId(counsellorId) {
-  const [counsellorRecord] = await rawDb.query(
-    'SELECT user_id FROM counsellors WHERE id = ? AND is_deleted = 0',
-    [counsellorId]
+  const [rows] = await rawDb.query(
+    "SELECT user_id FROM counsellors WHERE id = ? AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1",
+    [counsellorId],
   );
-  return counsellorRecord && counsellorRecord.length > 0 ? counsellorRecord[0].user_id : null;
+  return rows[0]?.user_id ?? null;
 }
 
-async function isConversationCurrentlyAssigned(conversation, userRole, userId) {
-  if (userRole === "student") {
-    const [leads] = await rawDb.query(
-      `SELECT 1 FROM leads
-       WHERE user_id = ? AND counsellor_id = ? AND is_deleted = 0
-         AND id = (SELECT MAX(current_lead.id) FROM leads current_lead WHERE current_lead.user_id = ? AND current_lead.is_deleted = 0)
-       LIMIT 1`,
-      [userId, conversation.counsellor_id, userId]
+const asConversation = (row) => row && ({
+  ...row,
+  _id: Number(row.id),
+  id: Number(row.id),
+  student_id: Number(row.student_id),
+  counsellor_id: Number(row.counsellor_id),
+  student_unread: Number(row.student_unread || 0),
+  counsellor_unread: Number(row.counsellor_unread || 0),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+  is_currently_assigned: Boolean(row.is_currently_assigned),
+});
+
+const asMessage = (row) => ({
+  ...row,
+  _id: Number(row.id),
+  id: Number(row.id),
+  conversation_id: Number(row.conversation_id),
+  sender_id: Number(row.sender_id),
+  is_read: Boolean(row.is_read),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at,
+});
+
+async function isConversationCurrentlyAssigned(conversation, role, userId) {
+  if (role === "student") {
+    const [rows] = await rawDb.query(
+      `SELECT 1 FROM leads l WHERE l.user_id = ? AND l.counsellor_id = ? AND l.is_deleted = 0
+       AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = ? AND x.is_deleted = 0) LIMIT 1`,
+      [userId, conversation.counsellor_id, userId],
     );
-    return leads.length > 0;
-  } 
-  else if (userRole === "counsellor") {
+    return rows.length > 0;
+  }
+  if (role === "counsellor") {
     const counsellorId = await getCounsellorId(userId);
-    
-    if (!counsellorId) return false;
-    if (conversation.counsellor_id !== counsellorId) {
-      return false;
-    }
-    
-    const [lead] = await rawDb.query(
-      `SELECT id FROM leads
-       WHERE counsellor_id = ? AND user_id = ? AND is_deleted = 0
-         AND id = (SELECT MAX(current_lead.id) FROM leads current_lead WHERE current_lead.user_id = ? AND current_lead.is_deleted = 0)
-       LIMIT 1`,
-      [counsellorId, conversation.student_id, conversation.student_id]
+    if (!counsellorId || Number(conversation.counsellor_id) !== Number(counsellorId)) return false;
+    const [rows] = await rawDb.query(
+      `SELECT 1 FROM leads l WHERE l.counsellor_id = ? AND l.user_id = ? AND l.is_deleted = 0
+       AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = ? AND x.is_deleted = 0) LIMIT 1`,
+      [counsellorId, conversation.student_id, conversation.student_id],
     );
-    return lead && lead.length > 0;
+    return rows.length > 0;
   }
   return false;
 }
 
-/** Keep Mongo chat metadata aligned with the current MySQL account and assignment. */
-async function getOrSyncConversation({ studentId, counsellorId, studentName, counsellorName, studentCreatedAt }) {
-  const filter = { student_id: Number(studentId), counsellor_id: Number(counsellorId) };
-  let conversation = await Conversation.findOne(filter);
-  if (!conversation) {
-    try {
-      return await Conversation.create({
-        ...filter,
-        student_name: studentName || 'Student',
-        counsellor_name: counsellorName || 'Counsellor',
-        student_account_created_at: studentCreatedAt || undefined,
-        last_message: '',
-        last_message_at: studentCreatedAt || new Date(),
-      });
-    } catch (error) {
-      // Another request may have created the unique student/counsellor pair.
-      if (error.code !== 11000) throw error;
-      conversation = await Conversation.findOne(filter);
-    }
-  }
+async function getOrSyncConversation(input) {
+  const studentId = input.studentId ?? input.student_id;
+  const counsellorId = input.counsellorId ?? input.counsellor_id;
+  const studentName = input.studentName ?? input.student_name;
+  const counsellorName = input.counsellorName ?? input.counsellor_name;
+  const studentCreatedAt = input.studentCreatedAt ?? input.student_created_at;
+  await rawDb.query(
+    `INSERT INTO chat_conversations
+      (student_id, counsellor_id, student_name, counsellor_name, student_account_created_at, last_message, last_message_at)
+     VALUES (?, ?, ?, ?, ?, '', COALESCE(?, CURRENT_TIMESTAMP))
+     ON DUPLICATE KEY UPDATE student_name = VALUES(student_name), counsellor_name = VALUES(counsellor_name),
+       student_account_created_at = COALESCE(VALUES(student_account_created_at), student_account_created_at)`,
+    [studentId, counsellorId, studentName || "Student", counsellorName || "Counsellor", studentCreatedAt || null, studentCreatedAt || null],
+  );
+  const [rows] = await rawDb.query(
+    "SELECT * FROM chat_conversations WHERE student_id = ? AND counsellor_id = ? LIMIT 1",
+    [studentId, counsellorId],
+  );
+  return asConversation(rows[0]);
+}
 
-  const currentAccountCreated = studentCreatedAt ? new Date(studentCreatedAt) : null;
-  const storedAccountCreated = conversation.student_account_created_at
-    ? new Date(conversation.student_account_created_at)
-    : new Date(conversation.createdAt);
-  const isReusedStudentId = currentAccountCreated && storedAccountCreated < currentAccountCreated;
-
-  if (isReusedStudentId) {
-    // Numeric MySQL IDs can be reused after account deletion/database restore.
-    // Drop only messages that predate this account; retain any messages sent by
-    // the current student after their account was created.
-    await Message.deleteMany({
-      conversation_id: conversation._id,
-      createdAt: { $lt: currentAccountCreated },
-    });
+async function getAuthorizedConversation(req, conversationId, { allowAdmin = false } = {}) {
+  const [rows] = await rawDb.query(
+    "SELECT * FROM chat_conversations WHERE id = ? LIMIT 1",
+    [conversationId],
+  );
+  const conversation = rows[0];
+  if (!conversation) return { error: { status: 404, message: "Conversation not found." } };
+  const role = String(req.user.role || "").toLowerCase();
+  let authorized = allowAdmin && role === "admin";
+  if (role === "student") authorized ||= Number(conversation.student_id) === Number(req.user.id);
+  if (role === "counsellor") {
+    const counsellorId = await getCounsellorId(req.user.id);
+    authorized ||= Number(counsellorId) === Number(conversation.counsellor_id);
   }
-
-  const latestMessage = await Message.findOne({ conversation_id: conversation._id })
-    .sort({ createdAt: -1 })
-    .select('content createdAt')
-    .lean();
-  const set = {
-    student_name: studentName || 'Student',
-    counsellor_name: counsellorName || 'Counsellor',
-    student_account_created_at: currentAccountCreated || conversation.student_account_created_at,
-  };
-  if (isReusedStudentId) {
-    set.last_message = latestMessage?.content || '';
-    set.last_message_at = latestMessage?.createdAt || currentAccountCreated;
-    set.student_unread = 0;
-    set.counsellor_unread = 0;
-  } else if (!conversation.last_message && currentAccountCreated) {
-    // An empty conversation is new with the student account, not with the old
-    // Mongo document's createdAt timestamp.
-    set.last_message_at = currentAccountCreated;
-  }
-  await Conversation.updateOne(filter, { $set: set });
-  conversation.set(set);
-  return conversation;
+  if (!authorized) return { error: { status: 403, message: "Access denied. You are not part of this conversation." } };
+  return { conversation };
 }
 
 export async function sendMessage(req, res) {
   try {
-    const { conversationId, content } = req.body;
-    const user = req.user;
+    const { conversationId, content: rawContent } = req.body;
+    const content = String(rawContent || "").trim();
+    if (!conversationId || !content) return res.status(400).json({ message: "conversationId and content required." });
+    const parsedId = Number(conversationId);
+    if (!Number.isSafeInteger(parsedId) || parsedId < 1) return res.status(400).json({ message: "Invalid conversationId." });
 
-
-    if (!conversationId || !content?.trim()) {
-      return res
-        .status(400)
-        .json({ message: "conversationId and content required." });
+    const { conversation, error } = await getAuthorizedConversation(req, parsedId);
+    if (error) return res.status(error.status).json({ message: error.message });
+    if (!(await isConversationCurrentlyAssigned(conversation, req.user.role, req.user.id))) {
+      return res.status(403).json({ message: "Cannot send message: this counsellor/student is no longer assigned." });
     }
 
-    const conversation = await Conversation.findById(conversationId);
-    if (!conversation) {
-      return res.status(404).json({ message: "Conversation not found." });
+    const senderRole = String(req.user.role).toLowerCase();
+    const isStudent = senderRole === "student";
+    const recipientId = isStudent
+      ? (await getUserIdFromCounsellorId(conversation.counsellor_id))
+      : Number(conversation.student_id);
+    if (!recipientId) return res.status(409).json({ message: "The other chat participant is unavailable." });
+
+    const connection = await rawDb.getConnection();
+    let message;
+    try {
+      await connection.beginTransaction();
+      const [insert] = await connection.query(
+        `INSERT INTO chat_messages (conversation_id, sender_id, sender_role, sender_name, content, type, is_read)
+         VALUES (?, ?, ?, ?, ?, 'text', 0)`,
+        [parsedId, req.user.id, senderRole, req.user.name || "", content],
+      );
+      const unreadColumn = isStudent ? "counsellor_unread" : "student_unread";
+      await connection.query(
+        `UPDATE chat_conversations SET last_message = ?, last_message_at = CURRENT_TIMESTAMP,
+         ${unreadColumn} = ${unreadColumn} + 1 WHERE id = ?`,
+        [content, parsedId],
+      );
+      const [saved] = await connection.query("SELECT * FROM chat_messages WHERE id = ?", [insert.insertId]);
+      message = asMessage(saved[0]);
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
     }
 
-    // ✅ Check if user is part of this conversation
-    let isAuthorized = false;
+    chatSocketManager.broadcastConversation(req.user.tenantId, parsedId, "new_message", { message });
+    const preview = content.slice(0, 60);
+    const notification = { conversationId: parsedId, senderName: req.user.name, senderRole, preview };
+    chatSocketManager.sendUserEvent(req.user.tenantId, recipientId, "new_message_notification", notification);
+    chatSocketManager.sendUserEvent(req.user.tenantId, req.user.id, "new_message_notification", { ...notification, isFromMe: true });
 
-    if (user.role === "student" && conversation.student_id === user.id) {
-      isAuthorized = true;
-    } 
-    else if (user.role === "counsellor") {
-      const counsellorId = await getCounsellorId(user.id);
-      if (counsellorId && conversation.counsellor_id === counsellorId) {
-        isAuthorized = true;
-      }
-    }
-
-    if (!isAuthorized) {
-      return res.status(403).json({ 
-        message: "Access denied. You are not part of this conversation.",
-        details: {
-          userId: user.id,
-          userRole: user.role,
-          studentId: conversation.student_id,
-          counsellorId: conversation.counsellor_id
-        }
-      });
-    }
-
-    // ✅ Check if this conversation is currently assigned
-    const isAssigned = await isConversationCurrentlyAssigned(
-      conversation,
-      user.role,
-      user.id,
-    );
-    if (!isAssigned) {
-      return res.status(403).json({
-        message: "Cannot send message: this counsellor/student is no longer assigned.",
-      });
-    }
-
-    // ✅ Create the message
-    const message = await Message.create({
-      conversation_id: conversationId,
-      sender_id: user.id,
-      sender_role: user.role,
-      sender_name: user.name,
-      content: content.trim(),
-      type: "text",
-    });
-
-    // ✅ Determine recipient ID (user_id, not counsellor_id)
-    const isStudent = user.role === "student";
-    let recipientId;
-
-    if (isStudent) {
-      // Student sending to counsellor - get counsellor's user_id
-      const counsellorUserId = await getUserIdFromCounsellorId(conversation.counsellor_id);
-      recipientId = counsellorUserId || conversation.counsellor_id;
-    } else {
-      // Counsellor sending to student
-      recipientId = conversation.student_id;
-    }
-
-    // ✅ Determine unread field for recipient
-    const [recipientUser] = await rawDb.query(
-      'SELECT role FROM users WHERE id = ? AND is_deleted = 0',
-      [recipientId]
-    );
-
-    let unreadField = "student_unread";
-    if (recipientUser && recipientUser.length > 0) {
-      if (recipientUser[0].role === "counsellor") {
-        const counsellorId = await getCounsellorId(recipientId);
-        if (counsellorId) {
-          unreadField = "counsellor_unread";
-        }
-      } else if (recipientUser[0].role === "student") {
-        unreadField = "student_unread";
-      }
-    }
-
-    // ✅ Update conversation
-    await Conversation.findByIdAndUpdate(conversationId, {
-      last_message: content.trim(),
-      last_message_at: new Date(),
-      $inc: { [unreadField]: 1 },
-    });
-
-    const messageData = {
-      _id: message._id,
-      conversation_id: conversationId,
-      sender_id: user.id,
-      sender_role: user.role,
-      sender_name: user.name,
-      content: message.content,
-      createdAt: message.createdAt,
+    const senderLabel = senderRole === "counsellor" ? "Counsellor" : "Student";
+    const sseEvent = {
+      type: "new_chat_message", message: `${senderLabel} ${req.user.name}: ${content}`,
+      senderName: req.user.name, senderRole, conversationId: parsedId, preview, timestamp: new Date().toISOString(),
     };
-
-    const fullMessagePayload = { message: messageData };
-
-    // ✅ Publish to Ably
-    await publishToChannel(
-      `conversation:${conversationId}`,
-      "new_message",
-      fullMessagePayload,
-    );
-
-    await publishToChannel(`user:${recipientId}`, "new_message_notification", {
-      conversationId,
-      senderName: user.name,
-      senderRole: user.role,
-      preview: content.trim().slice(0, 60),
-    });
-
-    await publishToChannel(`user:${user.id}`, "new_message_notification", {
-      conversationId,
-      senderName: user.name,
-      senderRole: user.role,
-      preview: content.trim().slice(0, 60),
-      isFromMe: true,
-    });
-
-    // ---------- SSE NOTIFICATION FOR RECIPIENT ----------
+    try { sseManager.sendToUser(recipientId, sseEvent); } catch (err) { console.error("Chat SSE notification failed:", err); }
     try {
-      const senderLabel = user.role === "counsellor" ? "Counsellor" : "Student";
-      const sseEvent = {
-        type: "new_chat_message",
-        message: `${senderLabel} ${user.name}: ${content.trim()}`,
-        senderName: user.name,
-        senderRole: user.role,
-        conversationId: conversationId,
-        preview: content.trim(),
-        timestamp: new Date().toISOString(),
-      };
-      sseManager.sendToUser(recipientId, sseEvent);
-    } catch (sseError) {
-      console.error("❌ Failed to send SSE notification:", sseError);
-    }
-
-    // ---------- STORE NOTIFICATION IN DATABASE ----------
+      await storeNotification(recipientId, "chat_message", `New message from ${senderLabel} ${req.user.name}: ${preview}`, {
+        conversationId: parsedId, senderName: req.user.name, senderRole, preview,
+      });
+    } catch (err) { console.error("Chat notification storage failed:", err); }
     try {
-      const preview = content.trim().slice(0, 60);
-      const senderLabel = user.role === "counsellor" ? "Counsellor" : "Student";
-      await storeNotification(
-        recipientId,
-        "chat_message",
-        `New message from ${senderLabel} ${user.name}: ${preview}`,
-        {
-          conversationId,
-          senderName: user.name,
-          senderRole: user.role,
-          preview,
-        },
-      );
-    } catch (storeError) {
-      console.error("❌ Failed to store notification:", storeError);
-    }
-
-    // ---------- SEND EMAIL NOTIFICATION TO RECIPIENT ----------
-    try {
-      const [recipientUserEmail] = await rawDb.query(
-        'SELECT id, name, email FROM users WHERE id = ? AND is_deleted = 0',
-        [recipientId]
-      );
-
-      if (recipientUserEmail && recipientUserEmail.length > 0) {
-        const userData = recipientUserEmail[0];
-        await sendChatNotificationEmail({
-          recipientName: userData.name || "User",
-          recipientEmail: userData.email,
-          senderName: user.name,
-          senderRole: user.role,
-          messagePreview: content.trim(),
-          conversationId: conversationId,
-        });
-      }
-    } catch (emailError) {
-      console.error("❌ Failed to send chat notification email:", emailError);
-    }
-
-    res.status(201).json(messageData);
+      const [recipients] = await rawDb.query("SELECT name, email FROM users WHERE id = ? AND is_deleted = 0 LIMIT 1", [recipientId]);
+      if (recipients[0]?.email) await sendChatNotificationEmail({
+        recipientName: recipients[0].name || "User", recipientEmail: recipients[0].email,
+        senderName: req.user.name, senderRole, messagePreview: content, conversationId: parsedId,
+      });
+    } catch (err) { console.error("Chat email notification failed:", err); }
+    return res.status(201).json(message);
   } catch (error) {
     console.error("sendMessage error:", error);
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 }
 
 export async function sendTyping(req, res) {
   try {
     const { conversationId, isTyping } = req.body;
-    const user = req.user;
-
-    await publishToChannel(
-      `conversation:${conversationId}`,
-      isTyping ? "typing_start" : "typing_stop",
-      { userId: user.id, userName: user.name, role: user.role },
-    );
-
-    res.json({ ok: true });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
+    const parsedId = Number(conversationId);
+    const { conversation, error } = await getAuthorizedConversation(req, parsedId);
+    if (error) return res.status(error.status).json({ message: error.message });
+    if (!(await isConversationCurrentlyAssigned(conversation, req.user.role, req.user.id))) return res.status(403).json({ message: "Conversation is no longer assigned." });
+    chatSocketManager.broadcastConversation(req.user.tenantId, parsedId, isTyping ? "typing_start" : "typing_stop", {
+      userId: req.user.id, userName: req.user.name, role: req.user.role,
+    });
+    return res.json({ ok: true });
+  } catch (error) { return res.status(500).json({ message: error.message }); }
 }
 
 export async function syncConversations(req, res) {
   try {
-    // ✅ Get counsellor ID mapping
-    const [counsellorRecords] = await rawDb.query(`
-      SELECT c.id as counsellor_id, c.user_id, u.name as counsellor_name
-      FROM counsellors c
-      JOIN users u ON u.id = c.user_id
-      WHERE c.is_deleted = 0
-    `);
-
-    const counsellorMap = {};
-    counsellorRecords.forEach(c => {
-      counsellorMap[c.counsellor_id] = c.counsellor_name || 'Counsellor';
-    });
-
-    // ✅ Get all leads with counsellor_id and user_id
-    const [leads] = await rawDb.query(`
-      SELECT 
-        l.id as lead_id,
-        l.name as student_name,
-        l.email,
-        l.user_id,
-        l.counsellor_id
-      FROM leads l
-      WHERE l.counsellor_id IS NOT NULL
-        AND l.user_id IS NOT NULL
-        AND l.is_deleted = 0
-        AND l.status IN ('counseling', 'converted')
-    `);
-
-    let created = 0;
-
-    for (const lead of leads) {
-      const studentId = lead.user_id;
-      const counsellorId = lead.counsellor_id;
-      const counsellorName = counsellorMap[counsellorId] || 'Counsellor';
-
-      const existing = await Conversation.findOne({
-        student_id: studentId,
-        counsellor_id: counsellorId,
-      });
-
-      if (!existing) {
-        await Conversation.create({
-          student_id: studentId,
-          counsellor_id: counsellorId,
-          student_name: lead.student_name,
-          counsellor_name: counsellorName,
-          last_message: "",
-        });
-        created++;
-      }
-    }
-
-    res.json({ 
-      success: true, 
-      message: `Sync complete. ${created} conversations created.` 
-    });
+    const [leads] = await rawDb.query(
+      `SELECT l.user_id AS student_id, l.counsellor_id, student.name AS student_name,
+              student.created_at AS student_created_at, counsellor.name AS counsellor_name
+       FROM leads l JOIN users student ON student.id = l.user_id AND student.is_deleted = 0
+       JOIN counsellors c ON c.id = l.counsellor_id AND (c.is_deleted = 0 OR c.is_deleted IS NULL)
+       JOIN users counsellor ON counsellor.id = c.user_id AND counsellor.is_deleted = 0
+       WHERE l.counsellor_id IS NOT NULL AND l.user_id IS NOT NULL AND l.is_deleted = 0
+         AND l.status IN ('counseling', 'converted')`,
+    );
+    for (const lead of leads) await getOrSyncConversation({ tenantId: req.user.tenantId, ...lead });
+    return res.json({ success: true, message: `Sync complete. ${leads.length} conversations available.` });
   } catch (error) {
     console.error("Sync conversations error:", error);
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 }
 
 export async function getConversations(req, res) {
   try {
-    const userId = req.user.id;
-    const role = req.user.role;
-
-
-    let conversations = [];
-
+    const { id: userId, role, tenantId } = req.user;
+    let assignments = [];
     if (role === "student") {
-      // A student can have multiple lead records. Return conversations for
-      // each currently assigned counsellor instead of trusting an arbitrary
-      // first row (which could point at an old counsellor).
-      const [assignments] = await rawDb.query(
-        `SELECT DISTINCT c.id AS counsellor_id, u.name AS counsellor_name,
-                student.name AS student_name, student.created_at AS student_created_at
-         FROM leads l
-         JOIN counsellors c ON c.id = l.counsellor_id AND c.is_deleted = 0
+      const [rows] = await rawDb.query(
+        `SELECT DISTINCT c.id AS counsellor_id, u.name AS counsellor_name, student.name AS student_name,
+                student.created_at AS student_created_at
+         FROM leads l JOIN counsellors c ON c.id = l.counsellor_id AND (c.is_deleted = 0 OR c.is_deleted IS NULL)
          JOIN users u ON u.id = c.user_id AND u.is_deleted = 0
          JOIN users student ON student.id = l.user_id AND student.is_deleted = 0
          WHERE l.user_id = ? AND l.is_deleted = 0 AND l.counsellor_id IS NOT NULL
-           AND l.id = (SELECT MAX(current_lead.id) FROM leads current_lead WHERE current_lead.user_id = l.user_id AND current_lead.is_deleted = 0)`,
-        [userId]
-      );
-      for (const assignment of assignments) {
-        const conversation = await getOrSyncConversation({
-          studentId: userId,
-          counsellorId: assignment.counsellor_id,
-          studentName: assignment.student_name,
-          counsellorName: assignment.counsellor_name,
-          studentCreatedAt: assignment.student_created_at,
-        });
-        if (conversation) {
-          const convObj = conversation.toObject();
-          convObj.is_currently_assigned = true;
-          conversations.push(convObj);
-        }
-      }
-    } 
-    else if (role === "counsellor") {
-      // ✅ Get counsellor ID from counsellors table
+           AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = l.user_id AND x.is_deleted = 0)`, [userId]);
+      assignments = rows.map((row) => ({ student_id: Number(userId), ...row }));
+    } else if (role === "counsellor") {
       const counsellorId = await getCounsellorId(userId);
-
-      if (!counsellorId) {
-        return res.json([]);
-      }
-
-      const [leads] = await rawDb.query(
-        `SELECT l.user_id, u.name, u.created_at AS student_created_at FROM leads l
-         JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
+      if (!counsellorId) return res.json([]);
+      const [rows] = await rawDb.query(
+        `SELECT l.user_id AS student_id, u.name AS student_name, u.created_at AS student_created_at,
+                ? AS counsellor_id, ? AS counsellor_name
+         FROM leads l JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
          WHERE l.counsellor_id = ? AND l.is_deleted = 0 AND l.user_id IS NOT NULL
-           AND l.id = (SELECT MAX(current_lead.id) FROM leads current_lead WHERE current_lead.user_id = l.user_id AND current_lead.is_deleted = 0)`,
-        [counsellorId]
-      );
-      
-
-      if (!leads || leads.length === 0) {
-        return res.json([]);
-      }
-
-      for (const lead of leads) {
-        const conversation = await getOrSyncConversation({
-          studentId: lead.user_id,
-          counsellorId,
-          studentName: lead.name,
-          counsellorName: req.user.name,
-          studentCreatedAt: lead.student_created_at,
-        });
-
-        if (conversation) {
-          const convObj = conversation.toObject();
-          convObj.is_currently_assigned = true;
-          conversations.push(convObj);
-        }
-      }
+           AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = l.user_id AND x.is_deleted = 0)`,
+        [counsellorId, req.user.name || "Counsellor", counsellorId]);
+      assignments = rows;
     }
-
-    conversations.sort((a, b) => {
-      return new Date(b.last_message_at) - new Date(a.last_message_at);
-    });
-
-    res.json(conversations);
+    const conversations = [];
+    for (const assignment of assignments) {
+      const conversation = await getOrSyncConversation({ tenantId, ...assignment });
+      if (conversation) conversations.push({ ...conversation, is_currently_assigned: true });
+    }
+    conversations.sort((a, b) => new Date(b.last_message_at) - new Date(a.last_message_at));
+    return res.json(conversations);
   } catch (error) {
     console.error("getConversations error:", error);
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 }
 
 export async function getMessages(req, res) {
   try {
-    const { conversationId } = req.params;
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 50;
-    const skip = (page - 1) * limit;
-
-
-    const conversation = await Conversation.findById(conversationId);
-    if (!conversation) {
-      return res.status(404).json({ message: "Conversation not found." });
-    }
-
-    const userId = req.user.id;
-    const role = req.user.role;
-
-    // ✅ ADMIN: Always allowed
-    if (role === "admin") {
-      // allowed
-    }
-    // ✅ STUDENT: Check if they are the student in the conversation
-    else if (role === "student" && conversation.student_id === userId) {
-      // allowed
-    }
-    // ✅ COUNSELLOR: Check if they are the counsellor in the conversation
-    else if (role === "counsellor") {
-      const counsellorId = await getCounsellorId(userId);
-      if (counsellorId && conversation.counsellor_id === counsellorId) {
-        // allowed
-      } else {
-        return res.status(403).json({ 
-          message: "Access denied. You are not the counsellor for this conversation."
-        });
-      }
-    }
-    else {
-      return res.status(403).json({ 
-        message: "Access denied.",
-        details: {
-          userId,
-          role,
-          studentId: conversation.student_id,
-          counsellorId: conversation.counsellor_id
-        }
-      });
-    }
-
-    const messages = await Message.find({ conversation_id: conversationId })
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit);
-
-
-    res.json(messages.reverse());
+    const conversationId = Number(req.params.conversationId);
+    if (!Number.isSafeInteger(conversationId) || conversationId < 1) return res.status(400).json({ message: "Invalid conversationId." });
+    const { conversation, error } = await getAuthorizedConversation(req, conversationId, { allowAdmin: true });
+    if (error) return res.status(error.status).json({ message: error.message });
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
+    const offset = (page - 1) * limit;
+    const [rows] = await rawDb.query(
+      `SELECT * FROM chat_messages WHERE conversation_id = ?
+       ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      [conversation.id, limit, offset],
+    );
+    return res.json(rows.reverse().map(asMessage));
   } catch (error) {
     console.error("getMessages error:", error);
-    res.status(500).json({ message: error.message });
+    return res.status(500).json({ message: error.message });
   }
 }
 
 export async function startConversation(req, res) {
   try {
-    const userId = req.user.id;
-    const role = req.user.role;
-
-    let student_id, counsellor_id, student_name, counsellor_name, studentCreatedAt;
-
+    const { id: userId, role } = req.user;
+    let assignment;
     if (role === "student") {
-      student_id = userId;
-      student_name = req.user.name;
-      // Never accept a counsellor chosen by the client; resolve the student's
-      // current assignment from the lead record to prevent misrouted chats.
-      const [assignments] = await rawDb.query(
-        `SELECT c.id AS counsellor_id, u.name AS counsellor_name,
-                student.name AS student_name, student.created_at AS student_created_at
-         FROM leads l
-         JOIN counsellors c ON c.id = l.counsellor_id AND c.is_deleted = 0
+      const [rows] = await rawDb.query(
+        `SELECT l.user_id AS student_id, c.id AS counsellor_id, student.name AS student_name,
+                u.name AS counsellor_name, student.created_at AS student_created_at
+         FROM leads l JOIN counsellors c ON c.id = l.counsellor_id AND (c.is_deleted = 0 OR c.is_deleted IS NULL)
          JOIN users u ON u.id = c.user_id AND u.is_deleted = 0
          JOIN users student ON student.id = l.user_id AND student.is_deleted = 0
          WHERE l.user_id = ? AND l.is_deleted = 0 AND l.counsellor_id IS NOT NULL
-           AND l.id = (SELECT MAX(current_lead.id) FROM leads current_lead WHERE current_lead.user_id = l.user_id AND current_lead.is_deleted = 0)
-         LIMIT 1`,
-        [userId]
-      );
-      counsellor_id = assignments?.[0]?.counsellor_id;
-      counsellor_name = assignments?.[0]?.counsellor_name || "Counsellor";
-      student_name = assignments?.[0]?.student_name || student_name;
-      studentCreatedAt = assignments?.[0]?.student_created_at;
-    } else {
-      counsellor_id = userId;
-      counsellor_name = req.user.name;
-      student_id = parseInt(req.body.student_id);
-      student_name = req.body.student_name || "Student";
-      const ownCounsellorId = await getCounsellorId(userId);
-      const [assignment] = await rawDb.query(
-        `SELECT u.name AS student_name, u.created_at AS student_created_at FROM leads l
+           AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = l.user_id AND x.is_deleted = 0) LIMIT 1`, [userId]);
+      assignment = rows[0];
+    } else if (role === "counsellor") {
+      const counsellorId = await getCounsellorId(userId);
+      const studentId = Number(req.body.student_id);
+      if (!counsellorId || !Number.isSafeInteger(studentId)) return res.status(400).json({ message: "student_id required." });
+      const [rows] = await rawDb.query(
+        `SELECT l.user_id AS student_id, l.counsellor_id, u.name AS student_name,
+                ? AS counsellor_name, u.created_at AS student_created_at FROM leads l
          JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
          WHERE l.user_id = ? AND l.counsellor_id = ? AND l.is_deleted = 0
-           AND l.id = (SELECT MAX(current_lead.id) FROM leads current_lead WHERE current_lead.user_id = l.user_id AND current_lead.is_deleted = 0)
-         LIMIT 1`,
-        [student_id, ownCounsellorId]
-      );
-      if (!ownCounsellorId || !assignment?.length) {
-        return res.status(403).json({ message: "This student is not currently assigned to you." });
-      }
-      student_name = assignment[0].student_name;
-      studentCreatedAt = assignment[0].student_created_at;
-    }
-
-    if (!student_id || !counsellor_id) {
-      return res
-        .status(400)
-        .json({ message: "student_id and counsellor_id required." });
-    }
-
-    const conversation = await getOrSyncConversation({
-      studentId: student_id,
-      counsellorId: counsellor_id,
-      studentName: student_name,
-      counsellorName: counsellor_name,
-      studentCreatedAt,
-    });
-
-    res.json(conversation);
+           AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = l.user_id AND x.is_deleted = 0) LIMIT 1`,
+        [req.user.name || "Counsellor", studentId, counsellorId]);
+      assignment = rows[0];
+    } else return res.status(403).json({ message: "Only students and counsellors can start conversations." });
+    if (!assignment) return res.status(403).json({ message: "No current student/counsellor assignment is available." });
+    const conversation = await getOrSyncConversation({ tenantId: req.user.tenantId, ...assignment });
+    return res.json({ ...conversation, is_currently_assigned: true });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: error.message });
+    console.error("startConversation error:", error);
+    return res.status(500).json({ message: error.message });
   }
 }
 
 export async function markAsRead(req, res) {
   try {
-    const { conversationId } = req.params;
-    const userId = req.user.id;
-    const role = req.user.role;
-
-    await Message.updateMany(
-      {
-        conversation_id: conversationId,
-        sender_id: { $ne: userId },
-        is_read: false,
-      },
-      { is_read: true },
-    );
-
-    let unreadField = "";
-
-    if (role?.toLowerCase() === "student") {
-      unreadField = "student_unread";
-    }
-
-    if (
-      role?.toLowerCase() === "counsellor" ||
-      role?.toLowerCase() === "counselor"
-    ) {
-      unreadField = "counsellor_unread";
-    }
-    if (unreadField) {
-      await Conversation.findByIdAndUpdate(conversationId, {
-        [unreadField]: 0,
-      });
-    }
-
-    res.json({ message: "Messages marked as read." });
+    const conversationId = Number(req.params.conversationId);
+    const { conversation, error } = await getAuthorizedConversation(req, conversationId, { allowAdmin: true });
+    if (error) return res.status(error.status).json({ message: error.message });
+    const role = String(req.user.role || "").toLowerCase();
+    if (role === "student") {
+      await rawDb.query("UPDATE chat_messages SET is_read = 1 WHERE conversation_id = ? AND sender_role = 'counsellor' AND is_read = 0", [conversationId]);
+      await rawDb.query("UPDATE chat_conversations SET student_unread = 0 WHERE id = ?", [conversationId]);
+    } else if (role === "counsellor") {
+      await rawDb.query("UPDATE chat_messages SET is_read = 1 WHERE conversation_id = ? AND sender_role = 'student' AND is_read = 0", [conversationId]);
+      await rawDb.query("UPDATE chat_conversations SET counsellor_unread = 0 WHERE id = ?", [conversationId]);
+    } else if (role !== "admin") return res.status(403).json({ message: "Access denied." });
+    chatSocketManager.broadcastConversation(req.user.tenantId, conversationId, "messages_read", { conversationId, userId: req.user.id, role });
+    return res.json({ message: "Messages marked as read." });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: error.message });
+    console.error("markAsRead error:", error);
+    return res.status(500).json({ message: error.message });
   }
 }
 
 export async function getAllConversations(req, res) {
   try {
     const { start, end } = req.query;
-    let filter = {};
-    if (start && end) {
-      filter.createdAt = {
-        $gte: new Date(start),
-        $lt: new Date(end),
-      };
-    }
-
-    const conversations = await Conversation.find(filter)  
-      .sort({ last_message_at: -1 });
-    
-    res.json(conversations);
+    let sql = "SELECT * FROM chat_conversations";
+    const params = [];
+    if (start && end) { sql += " WHERE created_at >= ? AND created_at < ?"; params.push(new Date(start), new Date(end)); }
+    sql += " ORDER BY last_message_at DESC";
+    const [rows] = await rawDb.query(sql, params);
+    return res.json(rows.map(asConversation));
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: error.message });
+    console.error("getAllConversations error:", error);
+    return res.status(500).json({ message: error.message });
   }
 }

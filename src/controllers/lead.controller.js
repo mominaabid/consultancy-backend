@@ -11,12 +11,21 @@ import {
 } from "../services/email.service.js";
 import { logActivity } from "../services/activityLog.service.js";
 import { sendLeadAssignmentEmail } from "../services/counsellorEmail.service.js";
-import Conversation from "../models/mongo/Conversation.js";
 import sseManager from "../utils/sseManager.js";
 import { storeNotification } from "../utils/notificationHelper.js";
 import { assertStudentEmailAvailable, findOrCreateStudentAccount } from "../services/studentAccount.service.js";
 
 const { Lead, User, LeadEducation } = db;
+
+const isTodayOrFutureDate = (value) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  const parsed = new Date(year, month - 1, day);
+  if (parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) return false;
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  return value >= today;
+};
 
 // ✅ Helper function for search conditions (replaces Op.or)
 function buildSearchConditions(searchTerm) {
@@ -37,29 +46,6 @@ export function validateNoDuplicateDegrees(educationArray) {
   return null;
 }
 
-
-async function ensureConversation(
-  studentId,
-  counsellorId,
-  studentName,
-  counsellorName,
-) {
-  if (!studentId || !counsellorId) return null;
-  let conversation = await Conversation.findOne({
-    student_id: studentId,
-    counsellor_id: counsellorId,
-  });
-  if (!conversation) {
-    conversation = await Conversation.create({
-      student_id: studentId,
-      counsellor_id: counsellorId,
-      student_name: studentName,
-      counsellor_name: counsellorName,
-      last_message: "",
-    });
-  }
-  return conversation;
-}
 
 function computeEnglishTestOverallScore(testType, scores) {
   if (!testType || !scores) return null;
@@ -170,7 +156,7 @@ for (const field of dateFields) {
   // ✅ Updated valid columns - REMOVED study_level_id
   const validColumns = [
     'name', 'email', 'phone', 'dob', 'marital_status_id', 
-    'father_name', 'father_contact', 'home_address', 'source_id', 
+    'father_name', 'father_contact', 'home_address', 'reference', 'source_id', 
     'preferred_country', 'english_test_id', 
     'english_test_overall_score',  'counsellor_id',
     'status', 'profile_picture', 'has_entered_counseling', 'user_id'
@@ -204,7 +190,7 @@ export async function handleLeadEducation(leadId, educationArray, transaction = 
   }
 }
 
-async function handleFirstCounselingEntry(lead, actor) {
+async function handleFirstCounselingEntry(lead, actor, tenant) {
   if (!lead.email) {
     return;
   }
@@ -228,11 +214,11 @@ async function handleFirstCounselingEntry(lead, actor) {
   // expiry, a token-format mismatch.
   if (student.password_hash === "PENDING_SETUP" && Number(student.is_active) === 0) {
     const token = jwt.sign(
-      { id: student.id, email: student.email, role: "student", purpose: "setup" },
+      { id: student.id, email: student.email, role: "student", purpose: "setup", tenantId: tenant.id, companyCode: tenant.code },
       process.env.JWT_SECRET,
       { expiresIn: "24h" },
     );
-    const setupLink = `${process.env.FRONTEND_URL}/setup-password?token=${token}`;
+    const setupLink = `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(tenant.code)}&token=${token}`;
     await sendPasswordSetupEmail({ name: lead.name, email: lead.email, setupLink });
   }
 
@@ -248,22 +234,18 @@ async function handleFirstCounselingEntry(lead, actor) {
   });
 
   if (lead.counsellor_id) {
-    const counsellor = await User.findByPk(lead.counsellor_id, {
-      attributes: ["name"],
-    });
-    const exists = await Conversation.findOne({
-      student_id: student.id,
-      counsellor_id: lead.counsellor_id,
-    });
-    if (!exists) {
-      await Conversation.create({
-        student_id: student.id,
-        counsellor_id: lead.counsellor_id,
-        student_name: lead.name,
-        counsellor_name: counsellor?.name || "Counsellor",
-        last_message: "",
-      });
-    }
+    const [counsellors] = await rawDb.query(
+      `SELECT u.name FROM counsellors c JOIN users u ON u.id = c.user_id
+       WHERE c.id = ? AND (c.is_deleted = 0 OR c.is_deleted IS NULL) LIMIT 1`,
+      [lead.counsellor_id],
+    );
+    await rawDb.query(
+      `INSERT INTO chat_conversations
+        (student_id, counsellor_id, student_name, counsellor_name, student_account_created_at, last_message, last_message_at)
+       VALUES (?, ?, ?, ?, ?, '', COALESCE(?, CURRENT_TIMESTAMP))
+       ON DUPLICATE KEY UPDATE student_name = VALUES(student_name), counsellor_name = VALUES(counsellor_name)`,
+      [student.id, lead.counsellor_id, lead.name, counsellors[0]?.name || "Counsellor", student.created_at || null, student.created_at || null],
+    );
   }
 }
 // src/controllers/lead.controller.js - Fixed createLead
@@ -463,7 +445,7 @@ export async function createLead(req, res) {
       // Same reasoning as updateStage: the lead is already created successfully
       // at this point — an email failure here must not turn into a 500.
       try {
-        await handleFirstCounselingEntry(lead, req.user);
+        await handleFirstCounselingEntry(lead, req.user, req.tenant);
       } catch (setupErr) {
         console.error("⚠️ handleFirstCounselingEntry failed (lead still created):", setupErr);
       }
@@ -635,6 +617,37 @@ export async function getLeadById(req, res) {
       return res.status(404).json({ message: "Lead not found." });
     }
 
+    if (req.user?.role === "processing_officer") {
+      const [officers] = await rawDb.query(
+        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [req.user.id],
+      );
+      const officerId = officers?.[0]?.id;
+      let assignedToOfficer = Boolean(
+        officerId && Number(lead.assigned_processing_officer_id) === Number(officerId),
+      );
+      if (officerId && !assignedToOfficer) {
+        const [assignedApplications] = await rawDb.query(
+          "SELECT 1 FROM applications WHERE lead_id = ? AND processing_officer_id = ? AND is_deleted = 0 LIMIT 1",
+          [lead.id, officerId],
+        );
+        assignedToOfficer = assignedApplications.length > 0;
+      }
+      if (!assignedToOfficer) {
+        return res.status(403).json({ message: "This lead is not assigned to you." });
+      }
+    }
+
+    // Some pre-application leads have the contact email only on their linked
+    // student account. Expose that email consistently to the profile and vault.
+    if (!String(lead.email || "").trim() && lead.user_id) {
+      const [studentRows] = await rawDb.query(
+        "SELECT email FROM users WHERE id = ? AND is_deleted = 0 LIMIT 1",
+        [lead.user_id],
+      );
+      lead.email = studentRows?.[0]?.email || "";
+    }
+
     // ✅ Get education
     const educationResult = await rawDb.query(
       `SELECT le.*, cv.name as degree_name
@@ -757,6 +770,7 @@ export async function updateLead(req, res) {
       "father_name",
       "father_contact",
       "home_address",
+      "reference",
       "english_test_id",
       "english_test_overall_score",
     ];
@@ -995,7 +1009,7 @@ export async function markLeadReadyForApplication(req, res) {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// ASSIGN PROCESSING OFFICER TO A READY LEAD (admin-only)
+// ASSIGN PROCESSING OFFICER TO A LEAD AT ANY STAGE (admin-only)
 // ──────────────────────────────────────────────────────────────────────────────
 export async function assignProcessingOfficerToLead(req, res) {
   try {
@@ -1005,12 +1019,6 @@ export async function assignProcessingOfficerToLead(req, res) {
 
     const lead = await Lead.findByPk(req.params.id);
     if (!lead) return res.status(404).json({ message: "Lead not found." });
-
-    if (!lead.is_ready_for_application) {
-      return res.status(400).json({
-        message: "Lead must be marked ready for application before assigning a processing officer.",
-      });
-    }
 
     const [previousRows] = await rawDb.query(
       `SELECT u.name, u.email
@@ -1055,13 +1063,14 @@ export async function assignProcessingOfficerToLead(req, res) {
     });
 
     if (officer?.user_id) {
-      await storeNotification(
+      const notification = await storeNotification(
         officer.user_id,
         "lead_assigned_for_application",
         `Lead "${lead.name}" has been assigned to you for application creation.`,
         { leadId: lead.id, leadName: lead.name },
       );
       sseManager.sendToUser(officer.user_id.toString(), {
+        id: notification.id,
         type: "lead_assigned_for_application",
         message: `Lead "${lead.name}" has been assigned to you for application creation.`,
         leadId: lead.id,
@@ -1086,7 +1095,7 @@ export async function assignProcessingOfficerToLead(req, res) {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// GET LEADS READY FOR APPLICATION, ASSIGNED TO THE LOGGED-IN PROCESSING OFFICER
+// GET LEADS ASSIGNED TO THE LOGGED-IN PROCESSING OFFICER
 // ──────────────────────────────────────────────────────────────────────────────
 export async function getReadyLeadsForOfficer(req, res) {
   try {
@@ -1115,7 +1124,7 @@ export async function getReadyLeadsForOfficer(req, res) {
              l.is_ready_for_application, l.assigned_processing_officer_id, l.created_at
       FROM leads l
       LEFT JOIN config_values ett ON ett.id = l.english_test_id AND ett.type = 'english_test_type'
-      WHERE l.is_deleted = 0 AND l.status = 'converted' AND l.is_ready_for_application = 1
+      WHERE l.is_deleted = 0
         ${isAdmin ? "" : "AND l.assigned_processing_officer_id = ?"}
       ORDER BY l.created_at DESC
     `;
@@ -1234,7 +1243,7 @@ export async function updateStage(req, res) {
       // unreachable address) must not turn into a 500 for an operation that
       // actually worked.
       try {
-        await handleFirstCounselingEntry(lead, req.user);
+        await handleFirstCounselingEntry(lead, req.user, req.tenant);
       } catch (setupErr) {
         console.error("⚠️ handleFirstCounselingEntry failed (stage change still succeeded):", setupErr);
       }
@@ -1384,9 +1393,16 @@ export async function addNoteOnly(req, res) {
     const lead = await Lead.findByPk(req.params.id);
     if (!lead) return res.status(404).json({ message: "Lead not found." });
 
-    const { note } = req.body;
+    const { note, activity } = req.body;
     if (!note || !note.trim()) {
       return res.status(400).json({ message: "Note is required." });
+    }
+    if (activity?.enabled) {
+      const title = String(activity.title || "").trim();
+      const date = String(activity.date || "");
+      if (!title || title.length > 150 || !isTodayOrFutureDate(date)) {
+        return res.status(400).json({ message: "Activity title and today or a future date are required." });
+      }
     }
 
     const stageLabels = {
@@ -1408,6 +1424,24 @@ export async function addNoteOnly(req, res) {
       performedByName: req.user.name,
     });
 
+    if (activity?.enabled) {
+      const title = String(activity.title || "").trim();
+      const date = String(activity.date || "");
+      await rawDb.query(
+        `INSERT INTO calendar_activities (title, description, activity_date, lead_id, created_by, created_by_name)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [title, "", date, lead.id, req.user.id, req.user.name || "Staff"],
+      );
+      await logActivity({
+        leadId: lead.id,
+        actionType: "activity_created",
+        note: `Created activity: ${title} (${date})`,
+        performedBy: req.user.id,
+        performedByRole: req.user.role,
+        performedByName: req.user.name,
+      });
+    }
+
     await notifyLeadCounsellorOfNote(lead, note, req.user);
 
     res.json({ message: "Note added successfully" });
@@ -1418,7 +1452,7 @@ export async function addNoteOnly(req, res) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ✅ PUBLIC WEBSITE LEAD ENDPOINT (no auth — used by the Educatia website)
+// ✅ PUBLIC WEBSITE LEAD ENDPOINT (no auth — used by the Qubix website)
 // Creates a lead with status "new" and source "Website" so it appears in the
 // portal Leads page exactly like a manually created lead.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1745,7 +1779,7 @@ export async function createWebsiteLead(req, res) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ✅ PUBLIC LEAD STATUS TRACKER (no auth — used by the Educatia website)
+// ✅ PUBLIC LEAD STATUS TRACKER (no auth — used by the Qubix website)
 // A visitor enters the SAME email AND phone they applied with; both must match
 // the same lead. Returns only public-safe info: status + friendly message,
 // counsellor first name, submitted date. Anti-enumeration: identical generic

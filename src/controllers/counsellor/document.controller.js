@@ -1,9 +1,11 @@
 import db from "../../models/mysql/index.js";
-import { deleteFile, uploadFile } from "../../services/fileUpload.service.js";
+import { deleteFile, uploadVaultFile } from "../../services/fileUpload.service.js";
+import { validateVaultFile } from "../../services/documentVaultRules.js";
 import { logActivity } from "../../services/activityLog.service.js";
 import { logApplicationActivity } from "../../services/applicationActivityLog.service.js";
 import sseManager from "../../utils/sseManager.js";
 import { storeNotification } from "../../utils/notificationHelper.js";
+import { notifyDocumentUploaded } from "../../services/documentNotification.service.js";
 import rawDb from "../../config/db.js";
 const { Document, Lead, User, Application } = db;
 
@@ -58,17 +60,46 @@ export async function getAllDocuments(req, res) {
       const [rows] = await rawDb.query(
         `SELECT d.*,
                 l.name AS student_name,
-                l.email AS student_email,
-                cv.name AS doc_type_name
+                COALESCE(NULLIF(l.email, ''), d.student_email) AS student_email,
+                cv.name AS doc_type_name,
+                COALESCE((
+                  SELECT JSON_ARRAYAGG(adl.application_id)
+                  FROM application_document_links adl
+                  WHERE adl.document_id = d.id
+                ), JSON_ARRAY()) AS application_ids
          FROM student_documents d
-         INNER JOIN applications a ON a.id = d.application_id AND a.is_deleted = 0
-         INNER JOIN leads l ON l.id = d.student_id AND l.is_deleted = 0
+         LEFT JOIN leads l ON l.id = d.student_id AND l.is_deleted = 0
          LEFT JOIN config_values cv ON cv.id = d.doc_value
-         WHERE a.processing_officer_id = ? AND d.is_deleted = 0
+         WHERE d.is_deleted = 0
+           AND EXISTS (
+             SELECT 1
+             FROM leads access_lead
+             LEFT JOIN users access_user
+               ON access_user.id = access_lead.user_id AND access_user.is_deleted = 0
+             WHERE access_lead.is_deleted = 0
+               AND (
+                 d.student_id = access_lead.id
+                 OR LOWER(TRIM(d.student_email)) = LOWER(TRIM(COALESCE(NULLIF(access_lead.email, ''), access_user.email)))
+               )
+               AND (
+                 access_lead.assigned_processing_officer_id = ?
+                 OR EXISTS (
+                   SELECT 1 FROM applications a
+                   WHERE a.is_deleted = 0
+                     AND a.processing_officer_id = ?
+                     AND (a.lead_id = access_lead.id OR (access_lead.user_id IS NOT NULL AND a.user_id = access_lead.user_id))
+                 )
+               )
+           )
          ORDER BY d.created_at DESC`,
-        [officerRecordId]
+        [officerRecordId, officerRecordId]
       );
-      return res.json(rows);
+      return res.json((rows || []).map((row) => ({
+        ...row,
+        application_ids: typeof row.application_ids === "string"
+          ? JSON.parse(row.application_ids)
+          : row.application_ids,
+      })));
     }
 
     // Admin: see everything
@@ -120,20 +151,8 @@ export async function verifyDocument(req, res) {
     // record ID before comparing, otherwise valid assignments are rejected.
     if (!isAdmin) {
       if (req.user.role === "processing_officer") {
-        const [officerRows] = await rawDb.query(
-          'SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1',
-          [req.user.id]
-        );
-        const officerRecordId = officerRows?.[0]?.id;
-        const [appRows] = await rawDb.query(
-          'SELECT id FROM applications WHERE id = ? AND processing_officer_id = ? AND is_deleted = 0',
-          [document.application_id, officerRecordId]
-        );
-        if (!officerRecordId || !appRows || appRows.length === 0) {
-          return res
-            .status(403)
-            .json({ message: "Access denied - Application not assigned to you" });
-        }
+        // Processing officers can review documents in the centralized vault,
+        // including documents uploaded before an application exists.
       } else {
         const [counsellorRows] = await rawDb.query(
           'SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0 LIMIT 1',
@@ -155,6 +174,11 @@ export async function verifyDocument(req, res) {
        SET status = 'verified', reviewed_by = ?, reviewed_at = NOW(), updated_at = NOW()
        WHERE id = ?`,
       [req.user.id, documentId]
+    );
+    await rawDb.query(
+      `INSERT INTO document_audit_logs (document_id, student_email, application_id, action, user_id, user_role)
+       VALUES (?, LOWER(TRIM(?)), ?, 'verify', ?, ?)`,
+      [documentId, document.student_email || lead?.email || "", document.application_id || null, req.user.id, req.user.role],
     );
 
     // ✅ Send notification
@@ -227,20 +251,8 @@ export async function rejectDocument(req, res) {
     // record ID before comparing, otherwise valid assignments are rejected.
     if (!isAdmin) {
       if (req.user.role === "processing_officer") {
-        const [officerRows] = await rawDb.query(
-          'SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1',
-          [req.user.id]
-        );
-        const officerRecordId = officerRows?.[0]?.id;
-        const [appRows] = await rawDb.query(
-          'SELECT id FROM applications WHERE id = ? AND processing_officer_id = ? AND is_deleted = 0',
-          [document.application_id, officerRecordId]
-        );
-        if (!officerRecordId || !appRows || appRows.length === 0) {
-          return res
-            .status(403)
-            .json({ message: "Access denied - Application not assigned to you" });
-        }
+        // Processing officers can review documents in the centralized vault,
+        // including documents uploaded before an application exists.
       } else {
         const [counsellorRows] = await rawDb.query(
           'SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0 LIMIT 1',
@@ -262,6 +274,11 @@ export async function rejectDocument(req, res) {
        SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = NOW(), updated_at = NOW() 
        WHERE id = ?`,
       [reason || null, req.user.id, documentId]
+    );
+    await rawDb.query(
+      `INSERT INTO document_audit_logs (document_id, student_email, application_id, action, user_id, user_role, details)
+       VALUES (?, LOWER(TRIM(?)), ?, 'reject', ?, ?, JSON_OBJECT('reason', ?))`,
+      [documentId, document.student_email || lead?.email || "", document.application_id || null, req.user.id, req.user.role, reason || null],
     );
 
     // ✅ Send notification
@@ -321,6 +338,8 @@ export async function uploadForStudent(req, res) {
     if (!file) {
       return res.status(400).json({ message: "No file uploaded" });
     }
+    const validationMessage = validateVaultFile(file, false);
+    if (validationMessage) return res.status(400).json({ message: validationMessage });
     if (!application_id) {
       return res.status(400).json({ message: "Application ID is required" });
     }
@@ -408,6 +427,16 @@ if (!configRows || configRows.length === 0) {
 
 const docValueId = configRows[0].id;
 
+    const [existingVaultDocs] = await rawDb.query(
+      `SELECT cv.name FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
+       WHERE LOWER(TRIM(d.student_email))=LOWER(TRIM(?)) AND d.doc_value=? AND d.is_deleted=0
+        AND LOWER(d.status) NOT IN ('rejected') LIMIT 1`,
+      [lead.email, docValueId],
+    );
+    if (existingVaultDocs?.[0]) {
+      return res.status(409).json({ message: `Remove the previous ${existingVaultDocs[0].name || doc_type} first, then add the new one.` });
+    }
+
     // ✅ Check application exists using raw SQL
     const [appRows] = await rawDb.query(
       'SELECT * FROM applications WHERE id = ? AND lead_id = ? AND is_deleted = 0',
@@ -423,7 +452,7 @@ const docValueId = configRows[0].id;
     const application = appRows[0];
 
     // Upload file
-    const { fileUrl } = await uploadFile(file, lead.id, doc_type);
+    const { fileUrl, fileMime, fileSize, originalName } = await uploadVaultFile(file, lead.email, doc_type);
 
     // ✅ Determine status: if admin/counsellor AND is_received is true → verified
     let status = 'pending';
@@ -448,19 +477,24 @@ const docValueId = configRows[0].id;
   // ✅ Insert document
     const [docResult] = await rawDb.query(
       `INSERT INTO student_documents 
-        (student_id, application_id, doc_value, file_path, status, 
-         uploaded_by, uploaded_by_id, notes, 
+        (student_id, student_email, application_id, doc_value, file_path, original_file_name, mime_type, size_bytes, status,
+         uploaded_by, uploaded_by_id, uploaded_by_role, notes,
          is_collective, collective_doc_ids, is_received,
          created_at, updated_at) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+       VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
       [
         lead.id,
+        lead.email,
         parseInt(application_id),
         docValueId,
         fileUrl,
+        originalName,
+        fileMime,
+        fileSize,
         status,
         userRole,
         userId,
+        userRole,
         notes || null,
         isCollective,
         collectiveDocIds,
@@ -469,6 +503,15 @@ const docValueId = configRows[0].id;
     );
 
     const documentId = docResult.insertId;
+    await rawDb.query(
+      "INSERT IGNORE INTO application_document_links (application_id, document_id, attached_by, attached_by_role) VALUES (?, ?, ?, ?)",
+      [parseInt(application_id), documentId, userId, userRole],
+    );
+    await rawDb.query(
+      `INSERT INTO document_audit_logs (document_id, student_email, application_id, action, user_id, user_role, details)
+       VALUES (?, LOWER(TRIM(?)), ?, 'upload', ?, ?, JSON_OBJECT('documentType', ?))`,
+      [documentId, lead.email, parseInt(application_id), userId, userRole, doc_type],
+    );
 
     // ✅ Log activity
     await rawDb.query(
@@ -493,6 +536,15 @@ const docValueId = configRows[0].id;
       performedByName: req.user.name,
     });
 
+    await notifyDocumentUploaded({
+      lead,
+      applicationId: parseInt(application_id),
+      documentId,
+      docType: doc_type,
+      uploaderRole: userRole,
+      uploaderName: req.user.name,
+    });
+
     // ✅ Get the created document with doc_type_name
     const [docRows] = await rawDb.query(
       `SELECT d.*, cv.name as doc_type_name 
@@ -501,39 +553,6 @@ const docValueId = configRows[0].id;
        WHERE d.id = ?`,
       [documentId]
     );
-
-    // ✅ Send notifications if student has user account
-    if (lead.user_id) {
-      const docTypeLabel = doc_type
-        .replace(/_/g, " ")
-        .replace(/\b\w/g, (l) => l.toUpperCase());
-
-      const statusMessage = status === 'verified' 
-        ? ` (marked as received and verified)` 
-        : ` (pending review)`;
-
-      sseManager.sendToUser(lead.user_id, {
-        type: "document_shared",
-        documentId: documentId,
-        applicationId: parseInt(application_id),
-        message: `A new document (${docTypeLabel}) has been shared with you by your ${userRole === "admin" ? "administrator" : "counsellor"}.${statusMessage}`,
-        timestamp: new Date().toISOString(),
-      });
-
-      await storeNotification(
-        lead.user_id,
-        "document_shared",
-        `A new document (${docTypeLabel}) has been shared with you by your ${userRole === "admin" ? "administrator" : "counsellor"}.${statusMessage}`,
-        {
-          documentId: documentId,
-          applicationId: parseInt(application_id),
-          docType: doc_type || "other",
-          status: status,
-          sharedByRole: userRole,
-          sharedByName: req.user.name,
-        }
-      );
-    }
 
     res.status(201).json({
       success: true,
