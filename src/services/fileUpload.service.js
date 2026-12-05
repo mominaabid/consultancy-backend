@@ -21,12 +21,11 @@ const getPublicBaseUrl = () => {
   const configuredFileBase = process.env.FILE_BASE_URL?.trim();
   if (configuredFileBase) return configuredFileBase.replace(/\/+$/, "");
 
-  if (process.env.NODE_ENV === "production") {
-    return (process.env.BASE_URL || "https://backend.educatia.pk").replace(/\/+$/, "");
-  }
+  const configuredBase = process.env.BASE_URL?.trim();
+  if (configuredBase) return configuredBase.replace(/\/+$/, "");
 
-  // BASE_URL was previously used here, but in this project it may be left at
-  // 3001 while the API server actually runs on PORT=3002.
+  if (process.env.NODE_ENV === "production") return "https://backend.educatia.pk";
+
   return `http://localhost:${Number(process.env.PORT) || 3001}`;
 };
 

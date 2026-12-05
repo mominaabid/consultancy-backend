@@ -1,6 +1,7 @@
-import { Resend } from 'resend';
+import { createBrandedResend } from "./brandedEmail.service.js";
+import { loginCredentialsEmailHtml } from "./loginCredentialsEmailHtml.js";
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+const resend = createBrandedResend(process.env.RESEND_API_KEY);
 const FROM_EMAIL = process.env.RESEND_FROM_EMAIL || 'onboarding@resend.dev';
 
 export async function sendPasswordResetEmail({ name, email, resetLink }) {
@@ -10,10 +11,10 @@ export async function sendPasswordResetEmail({ name, email, resetLink }) {
     subject: "Reset your Qubix password",
     html: `
       <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:var(--brand-navy)">
-        <h2 style="color:#0d9488">Reset your password</h2>
+        <h2 style="color:#0878f9">Reset your password</h2>
         <p>Hello ${name || "there"},</p>
         <p>We received a request to reset the password for your Qubix account. Use the button below to choose a new password.</p>
-        <p style="margin:28px 0"><a href="${resetLink}" style="display:inline-block;background:#0d9488;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700">Reset password</a></p>
+        <p style="margin:28px 0"><a href="${resetLink}" style="display:inline-block;background:#0878f9;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700">Reset password</a></p>
         <p style="color:#64748b;font-size:13px">This link expires in 20 minutes and can be used once. If you did not request this, you can ignore this email.</p>
       </div>
     `,
@@ -25,6 +26,8 @@ export async function sendPasswordResetEmail({ name, email, resetLink }) {
 export async function sendCounsellorPasswordSetupEmail({
   name,
   email,
+  username,
+  companyCode,
   setupLink,
 }) {
   try {
@@ -40,6 +43,7 @@ export async function sendCounsellorPasswordSetupEmail({
           <p>
             Your counsellor account has been created. Click the button below to set your password and access your dashboard.
           </p>
+          ${loginCredentialsEmailHtml({ username, companyCode })}
 
           <a href="${setupLink}" 
              style="display:inline-block; background:#0d9488; color:#fff; 
@@ -70,7 +74,7 @@ export async function sendCounsellorPasswordSetupEmail({
   }
 }
 
-export async function sendPasswordSetupEmail({ name, email, setupLink }) {
+export async function sendPasswordSetupEmail({ name, email, username, companyCode, setupLink }) {
   try {
 
     const { data, error } = await resend.emails.send({
@@ -81,6 +85,7 @@ export async function sendPasswordSetupEmail({ name, email, setupLink }) {
         <div style="font-family: sans-serif; max-width: 500px; margin: 0 auto;">
           <h2 style="color: #0d9488;">Welcome to Qubix, ${name}!</h2>
           <p>Your counsellor has moved your application forward. Click below to set your password.</p>
+          ${loginCredentialsEmailHtml({ username, companyCode })}
 
           <a href="${setupLink}" 
              style="display:inline-block; background:#0d9488; color:#fff; 
@@ -103,6 +108,20 @@ export async function sendPasswordSetupEmail({ name, email, setupLink }) {
     console.error("❌ Email error:", error);
     throw error;
   }
+}
+
+export async function sendBusinessAdminInvitationEmail({ name, email, username, companyCode, businessId, businessName, setupLink }) {
+  const safe = (value) => String(value || "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+  const { data, error } = await resend.emails.send({
+    businessId,
+    businessName,
+    from: `"Qubix" <${FROM_EMAIL}>`,
+    to: email,
+      subject: `Set up your Qubix ${businessName} Admin account`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;color:#172033"><div style="background:#1677ff;color:#fff;padding:24px;border-radius:12px 12px 0 0"><h1 style="margin:0">Qubix</h1></div><div style="padding:24px;border:1px solid #e2e8f0;border-top:0;border-radius:0 0 12px 12px"><h2>Admin account invitation</h2><p>Hello ${safe(name)},</p><p>You have been invited to administer <strong>${safe(businessName)}</strong>.</p><p>Your email is ${safe(email)}. Set a password using this secure link:</p>${loginCredentialsEmailHtml({ username, companyCode })}<p><a href="${safe(setupLink)}" style="display:inline-block;background:#1677ff;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold">Set up account</a></p><p style="color:#64748b;font-size:13px">This link expires in 24 hours and can only be used once. Qubix will never email you a password.</p></div></div>`,
+  });
+  if (error) throw error;
+  return data;
 }
 
 // 🌐 Notify an admin that a new lead just arrived from the Qubix website

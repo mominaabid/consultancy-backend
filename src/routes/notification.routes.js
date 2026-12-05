@@ -5,13 +5,20 @@ import auth from "../middleware/auth.middleware.js";
 
 const router = Router();
 
+const notificationWhere = (req, where) => {
+    where.user_id = req.user.id;
+    if (req.user.role !== "super_admin" && req.user.businessId != null) {
+        where.business_id = Number(req.user.businessId);
+    }
+    return where;
+};
+
 // GET /api/notifications?unread=true
 router.get("/", auth, async (req, res) => {
     try {
-        const userId = req.user.id;
      const unreadOnly = req.query.unread === 'true' || req.query.is_read === 'true';
         
-        const where = { user_id: userId };
+        const where = notificationWhere(req, {});
         if (unreadOnly) {
             where.is_read = 0;
         }
@@ -36,11 +43,10 @@ router.get("/", auth, async (req, res) => {
 router.patch("/:id/read", auth, async (req, res) => {
     try {
         const notificationId = req.params.id;
-        const userId = req.user.id;
         
         const updated = await db.Notification.update(
             { is_read: 1 },
-            { where: { id: notificationId, user_id: userId } }
+            { where: notificationWhere(req, { id: notificationId }) }
         );
         
         if (updated === 0) {
@@ -66,11 +72,10 @@ router.patch("/:id/read", auth, async (req, res) => {
 // PATCH /api/notifications/mark-all-read
 router.patch("/mark-all-read", auth, async (req, res) => {
     try {
-        const userId = req.user.id;
         
         const updated = await db.Notification.update(
             { is_read: 1 },
-            { where: { user_id: userId, is_read: 0 } }
+            { where: notificationWhere(req, { is_read: 0 }) }
         );
         
         res.json({
@@ -92,7 +97,7 @@ router.delete("/", auth, async (req, res) => {
         const userId = req.user.id;
         
         const deleted = await db.Notification.destroy({
-            where: { user_id: userId }
+            where: notificationWhere(req, {})
         });
         
         res.json({

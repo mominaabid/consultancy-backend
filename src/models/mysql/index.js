@@ -1,5 +1,6 @@
 // src/models/mysql/index.js
 import mysqlDb from "../../config/db.js";
+import { createUserWithUsername } from "../../services/businessUsername.service.js";
 
 // ✅ Base model with common methods
 class BaseModel {
@@ -106,6 +107,9 @@ class BaseModel {
     }
 
     async create(data) {
+        if (this.table === 'users') {
+            return createUserWithUsername(data);
+        }
         const keys = Object.keys(data);
         const values = Object.values(data);
         const placeholders = keys.map(() => '?').join(', ');

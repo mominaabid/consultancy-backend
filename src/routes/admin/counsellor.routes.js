@@ -22,7 +22,7 @@ import { createCounsellor,
 const router = Router();
 router.use(auth);
 router.use((req, res, next) => {
-  if (req.user.role !== "admin") {
+  if (!["admin", "super_admin"].includes(req.user.role)) {
     return res.status(403).json({
       success: false,
       message: "Access denied. Admin only.",

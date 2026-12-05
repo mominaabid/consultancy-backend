@@ -1,17 +1,23 @@
 // src/controllers/country.controller.js
 import rawDb from "../config/db.js";
 
+const countryScope = (req, alias = "") => req.user?.businessId == null
+    ? { sql: "1 = 1", params: [] }
+    : { sql: `(${alias ? `${alias}.` : ""}business_id = ? OR ${alias ? `${alias}.` : ""}business_id IS NULL)`, params: [Number(req.user.businessId)] };
+
 // ✅ Get all countries (exclude soft deleted)
 export async function getCountries(req, res) {
     try {
         const isAdmin = req.user?.role === 'admin';
-        let query = 'SELECT id, name, code, is_active, is_deleted, user_id, created_at, updated_at FROM countries WHERE is_deleted = 0';
+        const scope = countryScope(req, "c");
+        let query = `SELECT c.id, c.name, c.code, c.is_active, c.is_deleted, c.user_id, c.business_id, c.created_at, c.updated_at FROM countries c WHERE c.is_deleted = 0 AND ${scope.sql}`;
         if (!isAdmin) {
             query += ' AND is_active = 1';
         }
         query += ' ORDER BY name';
         
-        const [countries] = await rawDb.query(query);
+        query = query.replace("is_active = 1", "c.is_active = 1").replace("ORDER BY name", "ORDER BY (c.business_id IS NULL), c.name");
+        const [countries] = await rawDb.query(query, scope.params);
         
         
         res.json({
@@ -33,8 +39,8 @@ export async function getCountryById(req, res) {
     try {
         const { id } = req.params;
         const [rows] = await rawDb.query(
-            'SELECT id, name, code, is_active, is_deleted, user_id, created_at, updated_at FROM countries WHERE id = ? AND is_deleted = 0',
-            [id]
+            `SELECT id, name, code, is_active, is_deleted, user_id, business_id, created_at, updated_at FROM countries WHERE id = ? AND is_deleted = 0 AND (${countryScope(req).sql})`,
+            [id, ...countryScope(req).params]
         );
         const country = rows[0];
         
@@ -97,8 +103,8 @@ export async function createCountry(req, res) {
         
         // Insert the country
         const result = await rawDb.query(
-            'INSERT INTO countries (name, code, is_active, is_deleted, user_id) VALUES (?, ?, ?, 0, ?)',
-            [trimmedName, trimmedCode, is_active, req.user.id]
+            'INSERT INTO countries (name, code, is_active, is_deleted, user_id, business_id) VALUES (?, ?, ?, 0, ?, ?)',
+            [trimmedName, trimmedCode, is_active, req.user.id, req.user.businessId ?? null]
         );
         
         // Get insert ID properly
@@ -304,8 +310,8 @@ export async function getCitiesByCountry(req, res) {
     try {
         const { countryId } = req.params;
         const [cities] = await rawDb.query(
-            'SELECT id, name FROM cities WHERE country_id = ? AND is_active = 1 AND is_deleted = 0 ORDER BY name',
-            [countryId]
+            `SELECT id, name FROM cities WHERE country_id = ? AND is_active = 1 AND is_deleted = 0 AND (${countryScope(req, "cities").sql}) ORDER BY (business_id IS NULL), name`,
+            [countryId, ...countryScope(req, "cities").params]
         );
         
         res.json({
@@ -330,9 +336,9 @@ export async function getUniversitiesByCountry(req, res) {
             `SELECT u.id, u.name, u.website, u.ranking, ci.name as city_name
              FROM universities u
              LEFT JOIN cities ci ON u.city_id = ci.id
-             WHERE u.country_id = ? AND u.is_active = 1 AND u.is_deleted = 0
-             ORDER BY u.ranking ASC, u.name`,
-            [countryId]
+             WHERE u.country_id = ? AND u.is_active = 1 AND u.is_deleted = 0 AND (${countryScope(req, "u").sql})
+             ORDER BY (u.business_id IS NULL), u.ranking ASC, u.name`,
+            [countryId, ...countryScope(req, "u").params]
         );
         
         res.json({

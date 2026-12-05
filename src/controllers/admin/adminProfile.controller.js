@@ -16,7 +16,8 @@ export const getAdminProfile = async (req, res) => {
     const [admins] = await rawDb.query(
       `SELECT 
         id, 
-        name, 
+        name,
+        username,
         email, 
         role, 
         is_active, 
@@ -37,7 +38,7 @@ export const getAdminProfile = async (req, res) => {
 
     const admin = admins[0];
 
-    if (admin.role !== "admin") {
+    if (!['admin', 'super_admin'].includes(admin.role)) {
       return res.status(403).json({
         success: false,
         message: "Access denied. Not an admin."
@@ -48,6 +49,7 @@ export const getAdminProfile = async (req, res) => {
     const response = {
       id: admin.id,
       name: admin.name,
+      username: admin.username,
       email: admin.email,
       role: admin.role,
       is_active: admin.is_active === 1,
@@ -95,7 +97,7 @@ export const updateAdminProfile = async (req, res) => {
     // ✅ Check if admin exists
     const [admins] = await rawDb.query(
       `SELECT id FROM users 
-       WHERE id = ? AND is_deleted = 0 AND role = 'admin'`,
+       WHERE id = ? AND is_deleted = 0 AND role IN ('admin', 'super_admin')`,
       [userId]
     );
 
@@ -110,7 +112,7 @@ export const updateAdminProfile = async (req, res) => {
     await rawDb.query(
       `UPDATE users 
        SET name = ?, updated_at = NOW() 
-       WHERE id = ? AND is_deleted = 0 AND role = 'admin'`,
+       WHERE id = ? AND is_deleted = 0 AND role IN ('admin', 'super_admin')`,
       [name.trim(), userId]
     );
 
@@ -199,7 +201,7 @@ export const uploadAdminProfileImage = async (req, res) => {
     // ✅ Check if admin exists
     const [admins] = await rawDb.query(
       `SELECT id FROM users 
-       WHERE id = ? AND is_deleted = 0 AND role = 'admin'`,
+       WHERE id = ? AND is_deleted = 0 AND role IN ('admin', 'super_admin')`,
       [userId]
     );
 
@@ -214,7 +216,7 @@ export const uploadAdminProfileImage = async (req, res) => {
     await rawDb.query(
       `UPDATE users 
        SET profile_image = ?, updated_at = NOW() 
-       WHERE id = ? AND is_deleted = 0 AND role = 'admin'`,
+       WHERE id = ? AND is_deleted = 0 AND role IN ('admin', 'super_admin')`,
       [relativePath, userId]
     );
 

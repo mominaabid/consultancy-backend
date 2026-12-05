@@ -17,10 +17,10 @@ const ALLOWED_MIMES = [
 ];
 const MAX_SIZE = 5 * 1024 * 1024;
 
-async function getLeadForUser(userId, userEmail) {
+async function getLeadForUser(userId, userEmail, businessId) {
   const [leadRows] = await rawDb.query(
-    "SELECT * FROM leads WHERE (user_id = ? OR email = ?) AND is_deleted = 0 LIMIT 1",
-    [userId, userEmail],
+    "SELECT * FROM leads WHERE (user_id = ? OR LOWER(TRIM(email)) = LOWER(TRIM(?))) AND business_id = ? AND is_deleted = 0 LIMIT 1",
+    [userId, userEmail, Number(businessId)],
   );
   return leadRows?.[0] || null;
 }
@@ -30,6 +30,10 @@ async function getLeadForUser(userId, userEmail) {
 // ============================================
 export async function getDocumentTypes(req, res) {
   try {
+    const businessId = Number(req.user?.businessId ?? req.query.businessId);
+    if (!Number.isInteger(businessId) || businessId < 1) {
+      return res.json({ success: true, data: [] });
+    }
     const [types] = await rawDb.query(
       `SELECT 
         id, 
@@ -41,7 +45,9 @@ export async function getDocumentTypes(req, res) {
        WHERE type = 'document_type' 
        AND is_deleted = 0 
        AND is_active = 1
+       AND business_id = ?
        ORDER BY name ASC`
+      , [businessId]
     );
 
     // Format for frontend
@@ -455,8 +461,9 @@ export async function uploadDocument(req, res) {
          WHERE type = 'document_type' 
          AND LOWER(name) = LOWER(?) 
          AND is_deleted = 0 
+         AND business_id = ?
          LIMIT 1`,
-        [doc_type]
+        [doc_type, lead.business_id]
       );
       if (!configRows || configRows.length === 0) {
         return res
@@ -467,6 +474,11 @@ export async function uploadDocument(req, res) {
     } else {
       docValueId = parseInt(doc_type);
     }
+    const [ownedTypes] = await rawDb.query(
+      "SELECT id FROM config_values WHERE id = ? AND type = 'document_type' AND business_id = ? AND is_deleted = 0 AND is_active = 1 LIMIT 1",
+      [docValueId, lead.business_id],
+    );
+    if (!ownedTypes.length) return res.status(400).json({ success: false, message: "Invalid document type for this business." });
 
     // ✅ FIX: Process collective_doc_ids - Convert keys to actual config_values IDs
     let processedCollectiveIds = null;
@@ -492,8 +504,9 @@ export async function uploadDocument(req, res) {
                  WHERE type = 'document_type' 
                  AND (LOWER(name) = LOWER(?) OR LOWER(name) = LOWER(?))
                  AND is_deleted = 0 
+                 AND business_id = ?
                  LIMIT 1`,
-                [id, id.replace(/_/g, ' ')] // Try both "passport" and "pass port"
+                [id, id.replace(/_/g, ' '), lead.business_id] // Try both "passport" and "pass port"
               );
               
               if (configRow && configRow.length > 0) {
@@ -513,9 +526,9 @@ export async function uploadDocument(req, res) {
     // Guard duplicates by normalized student identity, across every application.
     const docTypeName = await getDocTypeName(docValueId);
     const [activeVaultDocs] = await rawDb.query(
-      `SELECT id FROM student_documents WHERE LOWER(TRIM(student_email))=? AND doc_value=?
+      `SELECT id FROM student_documents WHERE LOWER(TRIM(student_email))=? AND doc_value=? AND business_id=?
        AND is_deleted=0 AND LOWER(status) NOT IN ('rejected') LIMIT 1`,
-      [normalizeEmail(lead.email), docValueId],
+      [normalizeEmail(lead.email), docValueId, lead.business_id],
     );
     if (activeVaultDocs?.length) {
       return res.status(409).json({ success: false, message: `Remove the previous ${docTypeName || "document"} first, then add the new one.` });
@@ -526,11 +539,12 @@ export async function uploadDocument(req, res) {
       `SELECT * FROM student_documents 
        WHERE student_id = ? 
        AND application_id = ? 
+      AND business_id = ?
        AND doc_value = ? 
        AND LOWER(status) = 'rejected'
        AND is_deleted = 0 
        LIMIT 1`,
-      [lead.id, parseInt(application_id), docValueId]
+      [lead.id, parseInt(application_id), lead.business_id, docValueId]
     );
 
     const existingDoc = existingDocs?.[0];
@@ -595,14 +609,15 @@ export async function uploadDocument(req, res) {
     } else {
       const [result] = await rawDb.query(
         `INSERT INTO student_documents 
-          (student_id, student_email, application_id, doc_value, file_path, original_file_name, mime_type, size_bytes, status, uploaded_by_role,
+          (student_id, student_email, application_id, business_id, doc_value, file_path, original_file_name, mime_type, size_bytes, status, uploaded_by_role,
            is_received, is_collective, collective_doc_ids,
            uploaded_by, uploaded_by_id, notes, created_at, updated_at)
-         VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+         VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
         [
           lead.id,
           lead.email,
           parseInt(application_id),
+          lead.business_id,
           docValueId,
           fileUrl,
           originalName,
@@ -785,7 +800,7 @@ export async function deleteDocument(req, res) {
       return res.status(404).json({ success: false, message: "Document not found" });
     }
 
-    const lead = await getLeadForUser(req.user.id, req.user.email);
+    const lead = await getLeadForUser(req.user.id, req.user.email, req.user.businessId);
     if (!lead || document.student_id !== lead.id) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
@@ -842,8 +857,13 @@ export async function deleteDocument(req, res) {
 // ============================================
 export async function getMobileDocs(req, res) {
   try {
+    const businessId = Number(req.user?.businessId ?? req.query.businessId);
+    if (!Number.isInteger(businessId) || businessId < 1) {
+      return res.status(200).json({ success: true, count: 0, data: [] });
+    }
     const [mobileDocs] = await rawDb.query(
-      "SELECT id, name, type FROM config_values WHERE type = 'document_type' AND is_deleted = 0 AND is_active = 1 ORDER BY name ASC"
+      "SELECT id, name, type FROM config_values WHERE type = 'document_type' AND business_id = ? AND is_deleted = 0 AND is_active = 1 ORDER BY name ASC",
+      [businessId]
     );
 
     res.status(200).json({

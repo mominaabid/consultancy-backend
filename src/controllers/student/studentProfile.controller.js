@@ -4,14 +4,20 @@ import rawDb from "../../config/db.js";
 // Helper to ensure student exists
 async function ensureStudentExists(userId, user) {
   const [students] = await rawDb.query(
-    `SELECT id FROM leads WHERE user_id = ? AND is_deleted = 0`,
-    [userId]
+    `SELECT id, business_id FROM leads
+     WHERE user_id = ? AND is_deleted = 0
+       AND (business_id = ? OR business_id IS NULL)
+     ORDER BY (business_id IS NULL) ASC, id ASC LIMIT 1`,
+    [userId, user.business_id ?? null]
   );
 
   if (students && students.length > 0) {
+    if (students[0].business_id == null && user.business_id != null) {
+      await rawDb.query("UPDATE leads SET business_id=?, updated_at=NOW() WHERE id=? AND business_id IS NULL", [user.business_id, students[0].id]);
+    }
     await rawDb.query(
-      "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND (student_id IS NULL OR student_email IS NULL) AND is_deleted=0",
-      [students[0].id, user.email, user.email],
+      "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND business_id = ? AND (student_id IS NULL OR student_email IS NULL) AND is_deleted=0",
+      [students[0].id, user.email, user.email, user.business_id ?? students[0].business_id],
     );
     return students[0];
   }
@@ -20,15 +26,17 @@ async function ensureStudentExists(userId, user) {
   // lead. Reuse that lead row on registration and bind those existing vault
   // records to the student account instead of creating a second lead.
   const [matchingLeads] = await rawDb.query(
-    `SELECT id FROM leads WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND is_deleted = 0
-     ORDER BY user_id IS NULL DESC LIMIT 1`,
-    [user.email],
+    `SELECT id, business_id FROM leads
+     WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND is_deleted = 0
+       AND (business_id = ? OR business_id IS NULL)
+     ORDER BY (business_id IS NULL) ASC, (user_id = ?) DESC, id ASC LIMIT 1`,
+    [user.email, user.business_id ?? null, userId],
   );
   if (matchingLeads?.[0]) {
-    await rawDb.query("UPDATE leads SET user_id=?, updated_at=NOW() WHERE id=?", [userId, matchingLeads[0].id]);
+    await rawDb.query("UPDATE leads SET user_id=?, business_id=COALESCE(business_id, ?), updated_at=NOW() WHERE id=?", [userId, user.business_id ?? null, matchingLeads[0].id]);
     await rawDb.query(
-      "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND is_deleted=0",
-      [matchingLeads[0].id, user.email, user.email],
+      "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND business_id = ? AND is_deleted=0",
+      [matchingLeads[0].id, user.email, user.email, user.business_id ?? matchingLeads[0].business_id],
     );
     return matchingLeads[0];
   }
@@ -38,8 +46,8 @@ async function ensureStudentExists(userId, user) {
     `INSERT INTO leads (
       name, email, phone, preferred_country, 
       status, profile_picture, has_entered_counseling, 
-      is_deleted, user_id, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+      is_deleted, user_id, business_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
     [
       user.name || 'Student',
       user.email,
@@ -49,18 +57,19 @@ async function ensureStudentExists(userId, user) {
       null,
       0,
       0,
-      userId
+      userId,
+      user.business_id
     ]
   );
 
   const [newStudent] = await rawDb.query(
-    `SELECT id FROM leads WHERE user_id = ? AND is_deleted = 0`,
-    [userId]
+    `SELECT id FROM leads WHERE user_id = ? AND (business_id = ? OR (business_id IS NULL AND ? IS NULL)) AND is_deleted = 0 ORDER BY (business_id IS NULL) ASC, id ASC LIMIT 1`,
+    [userId, user.business_id ?? null, user.business_id ?? null]
   );
 
   await rawDb.query(
-    "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND is_deleted=0",
-    [newStudent[0].id, user.email, user.email],
+    "UPDATE student_documents SET student_id=?, student_email=LOWER(TRIM(?)), updated_at=NOW() WHERE LOWER(TRIM(student_email))=LOWER(TRIM(?)) AND business_id = ? AND is_deleted=0",
+    [newStudent[0].id, user.email, user.email, user.business_id],
   );
 
   return newStudent[0];
@@ -79,7 +88,7 @@ export const getStudentProfile = async (req, res) => {
 
     // Get user details
     const [users] = await rawDb.query(
-      `SELECT id, name, email, is_active FROM users WHERE id = ? AND is_deleted = 0`,
+    `SELECT id, name, email, is_active, business_id FROM users WHERE id = ? AND is_deleted = 0`,
       [userId]
     );
 
@@ -119,8 +128,10 @@ export const getStudentProfile = async (req, res) => {
       FROM leads l
       LEFT JOIN counsellors cc ON l.counsellor_id = cc.id AND cc.is_deleted = 0
       LEFT JOIN users u ON cc.user_id = u.id AND u.is_deleted = 0
-      WHERE l.user_id = ? AND l.is_deleted = 0`,
-      [userId]
+      WHERE l.user_id = ? AND l.is_deleted = 0
+        AND (l.business_id = ? OR l.business_id IS NULL)
+      ORDER BY (l.business_id IS NULL) ASC, l.id ASC LIMIT 1`,
+      [userId, user.business_id ?? null]
     );
 
     if (!students || students.length === 0) {
@@ -216,7 +227,7 @@ export const updateStudentProfile = async (req, res) => {
 
     // Get user
     const [users] = await rawDb.query(
-      `SELECT id, name, email FROM users WHERE id = ? AND is_deleted = 0`,
+      `SELECT id, name, email, business_id FROM users WHERE id = ? AND is_deleted = 0`,
       [userId]
     );
 
@@ -234,9 +245,11 @@ export const updateStudentProfile = async (req, res) => {
 
     // Get current student data
     const [students] = await rawDb.query(
-      `SELECT id, name, email, phone FROM leads 
-       WHERE user_id = ? AND is_deleted = 0`,
-      [userId]
+      `SELECT id, name, email, phone, business_id FROM leads 
+       WHERE user_id = ? AND is_deleted = 0
+         AND (business_id = ? OR business_id IS NULL)
+       ORDER BY (business_id IS NULL) ASC, id ASC LIMIT 1`,
+      [userId, user.business_id ?? null]
     );
 
     const student = students[0];
@@ -257,34 +270,44 @@ export const updateStudentProfile = async (req, res) => {
 
     if (email !== undefined && email !== student.email) {
       // Check if email already exists
+      const normalizedEmail = String(email).trim().toLowerCase();
       const [existingEmail] = await rawDb.query(
-        `SELECT id FROM leads WHERE email = ? AND user_id != ? AND is_deleted = 0`,
-        [email, userId]
+        `SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? AND business_id = ? AND user_id != ? AND is_deleted = 0`,
+        [normalizedEmail, student.business_id, userId]
       );
-      if (existingEmail && existingEmail.length > 0) {
+      const [existingUserEmail] = await rawDb.query(
+        `SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND business_id = ? AND id <> ? AND is_deleted = 0`,
+        [normalizedEmail, student.business_id, userId]
+      );
+      if (existingEmail.length || existingUserEmail.length) {
         return res.status(409).json({
           success: false,
           message: "Email already registered by another user"
         });
       }
       updates.push("email = ?");
-      params.push(email);
+      params.push(normalizedEmail);
     }
 
     if (phone !== undefined && phone !== student.phone) {
       // Check if phone already exists
+      const normalizedPhone = String(phone).trim();
       const [existingPhone] = await rawDb.query(
-        `SELECT id FROM leads WHERE phone = ? AND user_id != ? AND is_deleted = 0`,
-        [phone, userId]
+        `SELECT id FROM leads WHERE phone = ? AND business_id = ? AND user_id != ? AND is_deleted = 0`,
+        [normalizedPhone, student.business_id, userId]
       );
-      if (existingPhone && existingPhone.length > 0) {
+      const [existingUserPhone] = await rawDb.query(
+        `SELECT id FROM users WHERE identity_phone = ? AND business_id = ? AND id <> ? AND is_deleted = 0`,
+        [normalizedPhone, student.business_id, userId]
+      );
+      if (existingPhone.length || existingUserPhone.length) {
         return res.status(409).json({
           success: false,
           message: "Phone number already registered"
         });
       }
       updates.push("phone = ?");
-      params.push(phone);
+      params.push(normalizedPhone);
     }
 
     if (preferred_country !== undefined) {
@@ -320,14 +343,22 @@ export const updateStudentProfile = async (req, res) => {
     // Only update if there are changes
     if (updates.length > 0) {
       updates.push("updated_at = NOW()");
-      params.push(userId);
+      params.push(student.id);
 
       await rawDb.query(
         `UPDATE leads 
          SET ${updates.join(", ")} 
-         WHERE user_id = ? AND is_deleted = 0`,
+         WHERE id = ? AND is_deleted = 0`,
         params
       );
+    }
+
+    if (email !== undefined || phone !== undefined) {
+      const userUpdates = [];
+      const userParams = [];
+      if (email !== undefined) { userUpdates.push("email = ?"); userParams.push(String(email).trim().toLowerCase()); }
+      if (phone !== undefined) { userUpdates.push("identity_phone = ?"); userParams.push(String(phone).trim() || null); }
+      if (userUpdates.length) await rawDb.query(`UPDATE users SET ${userUpdates.join(", ")} WHERE id = ? AND business_id = ? AND is_deleted = 0`, [...userParams, userId, student.business_id]);
     }
 
     // Get updated profile
@@ -354,8 +385,10 @@ export const updateStudentProfile = async (req, res) => {
       FROM leads l
       LEFT JOIN counsellors cc ON l.counsellor_id = cc.id AND cc.is_deleted = 0
       LEFT JOIN users u ON cc.user_id = u.id AND u.is_deleted = 0
-      WHERE l.user_id = ? AND l.is_deleted = 0`,
-      [userId]
+      WHERE l.user_id = ? AND l.is_deleted = 0
+        AND (l.business_id = ? OR l.business_id IS NULL)
+      ORDER BY (l.business_id IS NULL) ASC, l.id ASC LIMIT 1`,
+      [userId, student.business_id ?? null]
     );
 
     const updatedStudent = updatedStudents[0];
@@ -458,7 +491,7 @@ export const uploadProfilePicture = async (req, res) => {
 
     // Get user
     const [users] = await rawDb.query(
-      `SELECT id, name, email FROM users WHERE id = ? AND is_deleted = 0`,
+      `SELECT id, name, email, business_id FROM users WHERE id = ? AND is_deleted = 0`,
       [userId]
     );
 

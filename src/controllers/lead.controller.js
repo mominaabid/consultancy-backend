@@ -14,8 +14,10 @@ import { sendLeadAssignmentEmail } from "../services/counsellorEmail.service.js"
 import sseManager from "../utils/sseManager.js";
 import { storeNotification } from "../utils/notificationHelper.js";
 import { assertStudentEmailAvailable, findOrCreateStudentAccount } from "../services/studentAccount.service.js";
+import { businessScope, businessScopedWhere } from "../utils/businessScope.js";
 
 const { Lead, User, LeadEducation } = db;
+const findLeadForUser = (req, id) => Lead.findOne({ where: businessScopedWhere(req, id) });
 
 const isTodayOrFutureDate = (value) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return false;
@@ -199,7 +201,7 @@ async function handleFirstCounselingEntry(lead, actor, tenant) {
     return;
   }
 
-  const { student } = await findOrCreateStudentAccount({ name: lead.name, email: lead.email });
+  const { student } = await findOrCreateStudentAccount({ name: lead.name, email: lead.email, businessId: lead.business_id, phone: lead.phone, cnic: lead.cnic });
 
   if (!lead.user_id || lead.user_id !== student.id) {
     await Lead.update({ user_id: student.id }, { where: { id: lead.id } });
@@ -219,7 +221,7 @@ async function handleFirstCounselingEntry(lead, actor, tenant) {
       { expiresIn: "24h" },
     );
     const setupLink = `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(tenant.code)}&token=${token}`;
-    await sendPasswordSetupEmail({ name: lead.name, email: lead.email, setupLink });
+    await sendPasswordSetupEmail({ name: lead.name, email: lead.email, username: student.username, companyCode: tenant.code, setupLink });
   }
 
   await Lead.update({ has_entered_counseling: true }, { where: { id: lead.id } });
@@ -253,6 +255,17 @@ async function handleFirstCounselingEntry(lead, actor, tenant) {
 export async function createLead(req, res) {
   try {
     let sanitizedBody = sanitizeLeadData(req.body);
+    // Business ownership is taken from the authenticated user. Super Admins
+    // must explicitly choose a real business when creating a business-owned lead.
+    const requestedBusinessId = sanitizedBody.business_id;
+    delete sanitizedBody.business_id;
+    let businessId = req.user?.businessId == null ? null : Number(req.user.businessId);
+    if (req.user?.role === "super_admin") {
+      businessId = Number(req.user.businessId ?? requestedBusinessId);
+      const [businessRows] = await rawDb.query("SELECT id FROM businesses WHERE id = ? AND status = 'active' LIMIT 1", [businessId]);
+      if (!businessRows.length) return res.status(400).json({ success: false, message: "Select an active business for this lead." });
+    }
+    if (!Number.isInteger(businessId) || businessId < 1) return res.status(403).json({ success: false, message: "Your account is not assigned to a business." });
 
     // ✅ FIX: Auto-assign the lead to the counsellor who is creating it.
     // The counsellor's identity always comes from the authenticated token
@@ -276,6 +289,8 @@ export async function createLead(req, res) {
       counsellor_id: counsellorId, // ✅ counsellor is always assigned to themselves
     };
 
+    data.business_id = businessId;
+
     // Only non-counsellors (admin) may set/unset the counsellor assignment.
     if (req.user.role !== "counsellor") {
       data.counsellor_id = sanitizedBody.counsellor_id
@@ -286,11 +301,12 @@ export async function createLead(req, res) {
     if (data.email) {
       data.email = data.email.trim().toLowerCase();
 
-      if (data.status === "counseling") await assertStudentEmailAvailable(data.email);
+      if (data.status === "counseling") await assertStudentEmailAvailable(data.email, businessId);
 
       const existingLead = await Lead.findOne({
         where: {
           email: data.email,
+          business_id: businessId,
         },
       });
 
@@ -307,6 +323,7 @@ export async function createLead(req, res) {
       const existingPhoneLead = await Lead.findOne({
         where: {
           phone: data.phone,
+          business_id: businessId,
         },
       });
 
@@ -471,6 +488,18 @@ export async function getAllLeads(req, res) {
     const { page = 1, limit = 10, search, status, counsellor_id, source_id, start, end } = req.query;
     const offset = (page - 1) * limit;
     
+    // Student profile initialization historically created extra lead rows
+    // with a NULL business_id. Keep the real business-owned student record in
+    // boards and searches, while leaving the legacy rows available for audit.
+    const duplicateStudentFilter = `
+      AND NOT (
+        l.business_id IS NULL AND l.user_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM leads canonical
+          WHERE canonical.user_id = l.user_id
+            AND canonical.business_id IS NOT NULL
+            AND canonical.is_deleted = 0
+        )
+      )`;
     let sql = `
       SELECT 
         l.*, 
@@ -492,9 +521,10 @@ export async function getAllLeads(req, res) {
       LEFT JOIN config_values c ON l.source_id = c.id
       LEFT JOIN lead_educations le ON l.id = le.lead_id
       LEFT JOIN config_values cv ON le.degree_id = cv.id
-      WHERE l.is_deleted = 0
+      WHERE l.is_deleted = 0 AND ${businessScope(req, "l").sql}
+        ${duplicateStudentFilter}
     `;
-    const params = [];
+    const params = businessScope(req, "l").params;
     
     if (search) {
       const searchResult = buildSearchConditions(search);
@@ -542,8 +572,9 @@ export async function getAllLeads(req, res) {
     
     sql += ` GROUP BY l.id`;
     
-    let countSql = `SELECT COUNT(*) as total FROM leads l WHERE l.is_deleted = 0`;
-    const countParams = [];
+    const countScope = businessScope(req, "l");
+    let countSql = `SELECT COUNT(*) as total FROM leads l WHERE l.is_deleted = 0 AND ${countScope.sql} ${duplicateStudentFilter}`;
+    const countParams = [...countScope.params];
     
     // ✅ FIX: Also fix the count query
     if (req.user.role === "counsellor") {
@@ -611,7 +642,7 @@ export async function getAllLeads(req, res) {
 
 export async function getLeadById(req, res) {
   try {
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
 
     if (!lead || lead.is_deleted) {
       return res.status(404).json({ message: "Lead not found." });
@@ -710,13 +741,14 @@ export async function getLeadById(req, res) {
 
 export async function updateLead(req, res) {
   try {
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
 
     if (!lead) {
       return res.status(404).json({ message: "Lead not found." });
     }
 
     let sanitizedBody = sanitizeLeadData(req.body);
+    delete sanitizedBody.business_id;
 
     if (sanitizedBody.email) {
       sanitizedBody.email = sanitizedBody.email.trim().toLowerCase();
@@ -725,6 +757,7 @@ export async function updateLead(req, res) {
         const existingLead = await Lead.findOne({
           where: {
             email: sanitizedBody.email,
+            business_id: Number(lead.business_id),
           },
         });
 
@@ -748,6 +781,7 @@ export async function updateLead(req, res) {
         const existingPhoneLead = await Lead.findOne({
           where: {
             phone: sanitizedBody.phone,
+            ...businessScopedWhere(req, undefined),
           },
         });
 
@@ -847,7 +881,7 @@ export async function updateLead(req, res) {
       });
     }
 
-    const updatedLead = await Lead.findByPk(lead.id);
+    const updatedLead = await findLeadForUser(req, lead.id);
     // ✅ Use rawDb for education
     const education = await rawDb.query(
       'SELECT * FROM lead_educations WHERE lead_id = ?',
@@ -869,7 +903,7 @@ export async function assignCounsellor(req, res) {
       ? Number(req.body.counsellor_id)
       : null;
 
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
     if (!lead) {
       return res.status(404).json({ message: "Lead not found." });
     }
@@ -972,7 +1006,7 @@ export async function assignCounsellor(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function markLeadReadyForApplication(req, res) {
   try {
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
     if (!lead) return res.status(404).json({ message: "Lead not found." });
 
     if (lead.status !== "converted") {
@@ -1017,7 +1051,7 @@ export async function assignProcessingOfficerToLead(req, res) {
       ? Number(req.body.processing_officer_id)
       : null;
 
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
     if (!lead) return res.status(404).json({ message: "Lead not found." });
 
     const [previousRows] = await rawDb.query(
@@ -1099,7 +1133,7 @@ export async function assignProcessingOfficerToLead(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function getReadyLeadsForOfficer(req, res) {
   try {
-    const isAdmin = req.user.role === "admin";
+    const isAdmin = ["admin", "super_admin"].includes(req.user.role);
     let officerId = null;
 
     if (!isAdmin) {
@@ -1142,7 +1176,7 @@ export async function getReadyLeadsForOfficer(req, res) {
 
 export async function updateStage(req, res) {
   try {
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
     if (!lead) return res.status(404).json({ message: "Lead not found" });
 
     const { status, note, lost_reason_id, lost_note } = req.body;
@@ -1165,7 +1199,7 @@ export async function updateStage(req, res) {
     // Check the global unique email key before moving the lead. The User
     // model normally filters soft-deleted rows, while MySQL's unique index
     // does not, which otherwise surfaced as ER_DUP_ENTRY during account setup.
-    if (status === "counseling" && lead.email) await assertStudentEmailAvailable(lead.email);
+    if (status === "counseling" && lead.email) await assertStudentEmailAvailable(lead.email, lead.business_id ?? req.user.businessId);
 
     const updateData = { status };
     if (status === "lost") {
@@ -1249,7 +1283,7 @@ export async function updateStage(req, res) {
       }
     }
 
-    const updatedLead = await Lead.findByPk(lead.id);
+    const updatedLead = await findLeadForUser(req, lead.id);
     res.json({ 
       success: true,
       message: "Stage updated successfully", 
@@ -1266,7 +1300,7 @@ export async function updateStage(req, res) {
 
 export async function deleteLead(req, res) {
   try {
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
     if (!lead) return res.status(404).json({ message: "Lead not found." });
 
     await logActivity({
@@ -1360,7 +1394,7 @@ async function notifyLeadCounsellorOfNote(lead, note, actor) {
 
 export async function addStageNote(req, res) {
   try {
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
     if (!lead) return res.status(404).json({ message: "Lead not found." });
 
     const { stage, note } = req.body;
@@ -1390,7 +1424,7 @@ export async function addStageNote(req, res) {
 
 export async function addNoteOnly(req, res) {
   try {
-    const lead = await Lead.findByPk(req.params.id);
+    const lead = await findLeadForUser(req, req.params.id);
     if (!lead) return res.status(404).json({ message: "Lead not found." });
 
     const { note, activity } = req.body;
@@ -1428,9 +1462,9 @@ export async function addNoteOnly(req, res) {
       const title = String(activity.title || "").trim();
       const date = String(activity.date || "");
       await rawDb.query(
-        `INSERT INTO calendar_activities (title, description, activity_date, lead_id, created_by, created_by_name)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [title, "", date, lead.id, req.user.id, req.user.name || "Staff"],
+        `INSERT INTO calendar_activities (title, description, activity_date, lead_id, business_id, created_by, created_by_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [title, "", date, lead.id, lead.business_id ?? req.user.businessId, req.user.id, req.user.name || "Staff"],
       );
       await logActivity({
         leadId: lead.id,

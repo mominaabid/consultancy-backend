@@ -4,11 +4,14 @@ export async function listCalendarActivities(req, res) {
   try {
     const { month } = req.query;
     const monthStart = /^\d{4}-\d{2}$/.test(month || "") ? `${month}-01` : new Date().toISOString().slice(0, 7) + "-01";
-    const scope = req.user.role === "admin" ? "" : " AND created_by = ?";
-    const params = [monthStart, monthStart, ...(req.user.role === "admin" ? [] : [req.user.id])];
+    const isGlobalAdmin = req.user.role === "super_admin" && req.user.businessId == null;
+    const isBusinessAdmin = req.user.role === "admin";
+    const scope = isGlobalAdmin ? "" : " AND business_id = ?";
+    const creatorScope = isGlobalAdmin || isBusinessAdmin ? "" : " AND created_by = ?";
+    const params = [monthStart, monthStart, ...(isGlobalAdmin ? [] : [req.user.businessId]), ...(creatorScope ? [req.user.id] : [])];
     const [rows] = await rawDb.query(
       `SELECT id, title, description, DATE_FORMAT(activity_date, '%Y-%m-%d') AS activity_date, is_completed, lead_id, created_by, created_by_name
-       FROM calendar_activities WHERE activity_date >= ? AND activity_date < DATE_ADD(?, INTERVAL 1 MONTH)${scope}
+       FROM calendar_activities WHERE activity_date >= ? AND activity_date < DATE_ADD(?, INTERVAL 1 MONTH)${scope}${creatorScope}
        ORDER BY activity_date ASC, id DESC`,
       params,
     );
@@ -27,10 +30,13 @@ export async function updateCalendarActivityCompletion(req, res) {
       return res.status(400).json({ success: false, message: "Invalid activity id." });
     }
 
-    const scope = req.user.role === "admin" ? "" : " AND created_by = ?";
-    const params = [id, ...(req.user.role === "admin" ? [] : [req.user.id])];
+    const isGlobalAdmin = req.user.role === "super_admin" && req.user.businessId == null;
+    const isBusinessAdmin = req.user.role === "admin";
+    const scope = isGlobalAdmin ? "" : " AND business_id = ?";
+    const creatorScope = isGlobalAdmin || isBusinessAdmin ? "" : " AND created_by = ?";
+    const params = [id, ...(isGlobalAdmin ? [] : [req.user.businessId]), ...(creatorScope ? [req.user.id] : [])];
     const [existing] = await rawDb.query(
-      `SELECT id FROM calendar_activities WHERE id = ?${scope} LIMIT 1`,
+      `SELECT id FROM calendar_activities WHERE id = ?${scope}${creatorScope} LIMIT 1`,
       params,
     );
     if (!existing.length) {
@@ -38,12 +44,12 @@ export async function updateCalendarActivityCompletion(req, res) {
     }
 
     await rawDb.query(
-      `UPDATE calendar_activities SET is_completed = ? WHERE id = ?${scope}`,
+      `UPDATE calendar_activities SET is_completed = ? WHERE id = ?${scope}${creatorScope}`,
       [completed ? 1 : 0, ...params],
     );
     const [rows] = await rawDb.query(
-      "SELECT id, title, DATE_FORMAT(activity_date, '%Y-%m-%d') AS activity_date, is_completed FROM calendar_activities WHERE id = ? LIMIT 1",
-      [id],
+      `SELECT id, title, DATE_FORMAT(activity_date, '%Y-%m-%d') AS activity_date, is_completed FROM calendar_activities WHERE id = ?${scope}${creatorScope} LIMIT 1`,
+      [id, ...(isGlobalAdmin ? [] : [req.user.businessId]), ...(creatorScope ? [req.user.id] : [])],
     );
     return res.json({ success: true, activity: rows[0] });
   } catch (error) {

@@ -1,6 +1,7 @@
-import { Resend } from "resend";
+import { createBrandedResend } from "./brandedEmail.service.js";
+import { loginCredentialsEmailHtml } from "./loginCredentialsEmailHtml.js";
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+const resend = createBrandedResend(process.env.RESEND_API_KEY);
 const FROM_EMAIL = process.env.RESEND_FROM_EMAIL || "onboarding@resend.dev";
 
 function emailShell({ preheader = "", bodyHtml }) {
@@ -27,6 +28,8 @@ function emailShell({ preheader = "", bodyHtml }) {
 export async function sendProcessingOfficerPasswordSetupEmail({
   name,
   email,
+  username,
+  companyCode,
   setupLink,
 }) {
   try {
@@ -39,6 +42,7 @@ export async function sendProcessingOfficerPasswordSetupEmail({
         preheader: `Your Qubix processing officer account is ready, ${name}. Set your password to get started.`,
         bodyHtml: `
           <h2 style="margin:0 0 16px;color:#111827;font-size:19px;">Welcome, ${name} 👋</h2>
+          ${loginCredentialsEmailHtml({ username, companyCode })}
           <p style="margin:0 0 16px;">
             A QUBIX processing officer account has been created for you. As a processing
             officer, you'll be assigned applications to take through the admissions pipeline —

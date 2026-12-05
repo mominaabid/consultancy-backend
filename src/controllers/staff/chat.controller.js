@@ -4,6 +4,7 @@ import rawDb from "../../config/db.js";
 import staffSocketManager from "../../services/socket.service.js";
 import sseManager from "../../utils/sseManager.js";
 import { storeNotification } from "../../utils/notificationHelper.js";
+import { businessScope } from "../../utils/businessScope.js";
 
 const { StaffMessage } = db;
 
@@ -66,8 +67,8 @@ export async function sendMessage(req, res) {
         return res.status(400).json({ success: false, message: "Cannot message yourself" });
       }
       const [recipientRows] = await rawDb.query(
-        "SELECT id, name, role FROM users WHERE id = ? AND is_deleted = 0 AND role IN ('admin','counsellor','processing_officer')",
-        [recipient_id],
+        `SELECT id, name, role FROM users WHERE id = ? AND is_deleted = 0 AND role IN ('admin','counsellor','processing_officer') AND (${businessScope(req).sql})`,
+        [recipient_id, ...businessScope(req).params],
       );
       if (!recipientRows || recipientRows.length === 0) {
         return res.status(404).json({ success: false, message: "Recipient not found" });

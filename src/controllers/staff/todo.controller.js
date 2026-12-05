@@ -4,13 +4,15 @@ import rawDb from "../../config/db.js";
 import staffSocketManager from "../../services/socket.service.js";
 import { storeNotification } from "../../utils/notificationHelper.js";
 import sseManager from "../../utils/sseManager.js";
+import { businessScope } from "../../utils/businessScope.js";
 
 const { StaffTodo } = db;
 
 export async function getStaffUsers(req, res) {
   try {
     const [rows] = await rawDb.query(
-      "SELECT id, name, email, role FROM users WHERE role IN ('admin','counsellor','processing_officer') AND is_deleted = 0 ORDER BY name ASC",
+      `SELECT id, name, email, role FROM users WHERE role IN ('admin','counsellor','processing_officer') AND is_deleted = 0 AND (${businessScope(req).sql}) ORDER BY name ASC`,
+      businessScope(req).params,
     );
     res.json({ success: true, users: rows });
   } catch (error) {

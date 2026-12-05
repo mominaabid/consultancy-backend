@@ -35,6 +35,7 @@ import StudentApplicationRoutes from "./student/application.routes.js"; // Ensur
 import documentVaultRoutes from "./documentVault.routes.js";
 import calendarActivityRoutes from "./calendarActivity.routes.js";
 import { tenantContext } from "../middleware/auth.middleware.js";
+import businessRoutes from "./admin/business.routes.js";
 // ADD THESE ROUTES
 
 // ❌ REMOVE THIS LINE if it exists
@@ -50,6 +51,7 @@ router.use("/cities", cityRoutes);
 router.use("/universities", universityRoutes);
 router.use("/config", configRoutes); 
 router.use("/auth", authRoutes);
+router.use("/admin/businesses", businessRoutes);
 router.use("/chat", chatRoutes);
 router.use("/chatbot", chatbotRoutes);
 router.use("/sse", sseRoutes);

@@ -29,7 +29,7 @@ router.get("/events", authMiddleware, (req, res) => {
 });
 
 router.get("/stats", authMiddleware, (req, res) => {
-  if (req.user.role !== "admin" && req.user.role !== "counsellor") {
+  if (!["admin", "super_admin", "counsellor"].includes(req.user.role)) {
     return res.status(403).json({ message: "Admin or Counsellor only" });
   }
   res.json({

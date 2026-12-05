@@ -6,6 +6,7 @@ import rawDb from "../config/db.js";
 import { logActivity } from "../services/activityLog.service.js";
 import { sendCounsellorPasswordSetupEmail } from "../services/email.service.js";
 import jwt from "jsonwebtoken";
+import { businessScope, businessScopedWhere } from "../utils/businessScope.js";
 
 const { Counsellor, User, Lead } = db;
 
@@ -18,6 +19,10 @@ export async function createCounsellor(req, res) {
   try {
     const { name, father_name, email, phone, cnic, address, role, status } =
       req.body;
+    const businessId = Number(req.user.businessId);
+    const normalizedEmail = String(email || "").trim().toLowerCase();
+    const normalizedPhone = String(phone || "").trim();
+    const normalizedCnic = String(cnic || "").replace(/\D/g, "") || null;
 
     if (!emailRegex.test(email)) {
       return res.status(400).json({
@@ -30,7 +35,8 @@ export async function createCounsellor(req, res) {
     if (cnic) {
       const existingCnic = await Counsellor.findOne({
         where: {
-          cnic,
+          cnic: normalizedCnic,
+          business_id: businessId,
           is_deleted: false,
         },
       });
@@ -45,8 +51,9 @@ export async function createCounsellor(req, res) {
 
     // Check duplicate phone
     const existingPhone = await Counsellor.findOne({
-      where: {
-        phone,
+        where: {
+        phone: normalizedPhone,
+        business_id: businessId,
         is_deleted: false,
       },
     });
@@ -61,7 +68,8 @@ export async function createCounsellor(req, res) {
     // Check duplicate email in users
     const existingUser = await User.findOne({
       where: {
-        email,
+        email: normalizedEmail,
+        business_id: businessId,
         is_deleted: false,
       },
     });
@@ -73,11 +81,19 @@ export async function createCounsellor(req, res) {
       });
     }
 
+    const duplicateIdentity = normalizedPhone ? await User.findOne({ where: { business_id: businessId, identity_phone: normalizedPhone, is_deleted: 0 } }) : null;
+    if (duplicateIdentity) return res.status(409).json({ success: false, field: "phone", message: "This phone number is already used in this business." });
+    const duplicateCnic = normalizedCnic ? await User.findOne({ where: { business_id: businessId, identity_cnic: normalizedCnic, is_deleted: 0 } }) : null;
+    if (duplicateCnic) return res.status(409).json({ success: false, field: "cnic", message: "This CNIC is already used in this business." });
+
     // Create user (INACTIVE initially)
     const user = await User.create({
       name,
-      email,
+      email: normalizedEmail,
+      identity_phone: normalizedPhone || null,
+      identity_cnic: normalizedCnic,
       role: "counsellor",
+      business_id: businessId,
       is_active: false, // ✅ Set to false until password is set
     });
 
@@ -86,11 +102,12 @@ export async function createCounsellor(req, res) {
       user_id: user.id,
       name,
       father_name,
-      email,
-      phone,
-      cnic,
+      email: normalizedEmail,
+      phone: normalizedPhone,
+      cnic: normalizedCnic,
       address,
       role: role || "counsellor",
+      business_id: businessId,
       status: status || "active",
     });
 
@@ -144,6 +161,8 @@ export async function createCounsellor(req, res) {
     await sendCounsellorPasswordSetupEmail({
       name,
       email,
+      username: user.username,
+      companyCode: req.tenant.code,
       setupLink,
     });
 
@@ -162,7 +181,7 @@ export async function createCounsellor(req, res) {
     return res.status(201).json({
       success: true,
       message: "Counsellor created successfully. Setup email sent.",
-      data: counsellor,
+      data: { ...counsellor, username: user.username },
     });
   } catch (error) {
     console.error("❌ Create counsellor error:", error);
@@ -178,6 +197,7 @@ export async function createCounsellor(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function getAllCounsellors(req, res) {
   try {
+    const scope = businessScope(req, "c");
     const [counsellors] = await rawDb.query(`
       SELECT 
         c.id as counsellor_id,
@@ -192,12 +212,13 @@ export async function getAllCounsellors(req, res) {
         c.profile_image,
         u.id as user_id,
         u.email as user_email,
+        u.username,
         u.is_active
       FROM counsellors c
       LEFT JOIN users u ON c.user_id = u.id
-      WHERE c.is_deleted = 0
+      WHERE c.is_deleted = 0 AND ${scope.sql}
       ORDER BY c.name
-    `);
+    `, scope.params);
 
     // Check if we got valid data
     if (!counsellors || counsellors.length === 0) {
@@ -225,6 +246,7 @@ export async function getAllCounsellors(req, res) {
         profile_image: c.profile_image || null,
         user_id: c.user_id,
         user_email: c.user_email,
+        username: c.username,
         is_active: c.is_active || 0
       }));
 
@@ -265,6 +287,7 @@ export async function getCounsellorById(req, res) {
         c.profile_image,
         u.id as user_id,
         u.email as user_email,
+        u.username,
         u.is_active
        FROM counsellors c
        LEFT JOIN users u ON c.user_id = u.id
@@ -299,7 +322,7 @@ export async function getCounsellorById(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function updateCounsellor(req, res) {
   try {
-    const counsellor = await Counsellor.findByPk(req.params.id);
+    const counsellor = await Counsellor.findOne({ where: businessScopedWhere(req, req.params.id) });
 
     if (!counsellor) {
       return res.status(404).json({
@@ -319,7 +342,8 @@ export async function updateCounsellor(req, res) {
     if (req.body.email) {
       const existingCounsellor = await Counsellor.findOne({
         where: {
-          email: req.body.email,
+          email: String(req.body.email).trim().toLowerCase(),
+          business_id: counsellor.business_id,
           is_deleted: false,
         },
       });
@@ -336,7 +360,8 @@ export async function updateCounsellor(req, res) {
     if (req.body.phone) {
       const existingPhone = await Counsellor.findOne({
         where: {
-          phone: req.body.phone,
+          phone: String(req.body.phone).trim(),
+          business_id: counsellor.business_id,
           is_deleted: false,
         },
       });
@@ -353,7 +378,8 @@ export async function updateCounsellor(req, res) {
     if (req.body.cnic) {
       const existingCnic = await Counsellor.findOne({
         where: {
-          cnic: req.body.cnic,
+          cnic: String(req.body.cnic).replace(/\D/g, ""),
+          business_id: counsellor.business_id,
           is_deleted: false,
         },
       });
@@ -364,6 +390,22 @@ export async function updateCounsellor(req, res) {
           message: "Counsellor with this CNIC already exists",
         });
       }
+    }
+
+    const normalizedUpdateEmail = req.body.email ? String(req.body.email).trim().toLowerCase() : null;
+    if (normalizedUpdateEmail) {
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND LOWER(TRIM(email)) = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [counsellor.business_id, normalizedUpdateEmail, counsellor.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "email", message: "This email is already used in this business." });
+    }
+    const updatePhone = req.body.phone === undefined ? null : String(req.body.phone).trim();
+    if (updatePhone) {
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND identity_phone = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [counsellor.business_id, updatePhone, counsellor.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "phone", message: "This phone number is already used in this business." });
+    }
+    const updateCnic = req.body.cnic === undefined ? null : String(req.body.cnic).replace(/\D/g, "");
+    if (updateCnic) {
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND identity_cnic = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [counsellor.business_id, updateCnic, counsellor.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "cnic", message: "This CNIC is already used in this business." });
     }
 
     const oldEmail = counsellor.email;
@@ -381,12 +423,18 @@ export async function updateCounsellor(req, res) {
     });
 
     // Update counsellor
-    await Counsellor.update(req.body, { where: { id: counsellor.id } });
+    const { business_id: _ignoredBusinessId, ...counsellorUpdates } = req.body;
+    if (counsellorUpdates.email) counsellorUpdates.email = String(counsellorUpdates.email).trim().toLowerCase();
+    if (counsellorUpdates.phone) counsellorUpdates.phone = String(counsellorUpdates.phone).trim();
+    if (counsellorUpdates.cnic) counsellorUpdates.cnic = String(counsellorUpdates.cnic).replace(/\D/g, "");
+    await Counsellor.update(counsellorUpdates, { where: businessScopedWhere(req, counsellor.id) });
 
     // Update associated user
     const updateUserData = {
       name: req.body.name || counsellor.name,
-      email: req.body.email || counsellor.email,
+      email: req.body.email ? String(req.body.email).trim().toLowerCase() : counsellor.email,
+      identity_phone: req.body.phone !== undefined ? String(req.body.phone).trim() || null : undefined,
+      identity_cnic: req.body.cnic !== undefined ? String(req.body.cnic).replace(/\D/g, "") || null : undefined,
     };
     
     // Only update is_active if status is explicitly provided
@@ -394,11 +442,8 @@ export async function updateCounsellor(req, res) {
       updateUserData.is_active = req.body.status === "active";
     }
 
-    await User.update(updateUserData, {
-      where: {
-        email: oldEmail,
-      },
-    });
+    Object.keys(updateUserData).forEach((key) => updateUserData[key] === undefined && delete updateUserData[key]);
+    await User.update(updateUserData, { where: { id: counsellor.user_id, business_id: counsellor.business_id } });
 
     if (req.user) {
       await logActivity({
@@ -414,7 +459,7 @@ export async function updateCounsellor(req, res) {
       });
     }
 
-    const updatedCounsellor = await Counsellor.findByPk(counsellor.id);
+    const updatedCounsellor = await Counsellor.findOne({ where: businessScopedWhere(req, counsellor.id) });
     
     // Get updated user data
     const [userData] = await rawDb.query(
@@ -444,7 +489,7 @@ export async function updateCounsellor(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function deleteCounsellor(req, res) {
   try {
-    const counsellor = await Counsellor.findByPk(req.params.id);
+    const counsellor = await Counsellor.findOne({ where: businessScopedWhere(req, req.params.id) });
     if (!counsellor) {
       return res.status(404).json({ 
         success: false,
@@ -457,7 +502,7 @@ export async function deleteCounsellor(req, res) {
         is_deleted: true,
         status: "inactive",
       },
-      { where: { id: counsellor.id } }
+      { where: businessScopedWhere(req, counsellor.id) }
     );
 
     try {
@@ -483,7 +528,7 @@ export async function deleteCounsellor(req, res) {
 
     await Lead.update(
       { counsellor_id: null },
-      { where: { counsellor_id: counsellor.id } }
+      { where: { counsellor_id: counsellor.id, ...(req.user?.role === "admin" ? { business_id: Number(req.user.businessId) } : {}) } }
     );
 
     if (req.user) {
@@ -516,23 +561,25 @@ export async function deleteCounsellor(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function getCounsellorStats(req, res) {
   try {
+    const scope = businessScope(req, "c");
     const [totalResult] = await rawDb.query(`
       SELECT COUNT(*) as total 
       FROM counsellors c
-      WHERE c.is_deleted = 0
-    `);
+      WHERE c.is_deleted = 0 AND ${scope.sql}
+    `, scope.params);
 
     const [activeResult] = await rawDb.query(`
       SELECT COUNT(*) as active 
       FROM counsellors c
-      WHERE c.status = 'active' AND c.is_deleted = 0
-    `);
+      WHERE c.status = 'active' AND c.is_deleted = 0 AND ${scope.sql}
+    `, scope.params);
 
+    const leadScope = businessScope(req, "l");
     const [leadsResult] = await rawDb.query(`
       SELECT COUNT(*) as totalLeads 
       FROM leads l
-      WHERE l.is_deleted = 0
-    `);
+      WHERE l.is_deleted = 0 AND ${leadScope.sql}
+    `, leadScope.params);
 
     res.json({
       success: true,

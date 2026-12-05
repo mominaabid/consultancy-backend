@@ -12,23 +12,18 @@ async function getLeadForUser(userId) {
   return leadRows?.[0] || null;
 }
 
-async function getLeadIdsForUser(userId, userName, userEmail) {
+async function getLeadIdsForUser(userId, userName, userEmail, businessId) {
   const values = [userId];
   const conditions = ["user_id = ?"];
 
-  if (userName) {
-    conditions.push("LOWER(name) = LOWER(?)");
-    values.push(userName);
-  }
-
   if (userEmail) {
-    conditions.push("email = ?");
+    conditions.push("LOWER(TRIM(email)) = LOWER(TRIM(?))");
     values.push(userEmail);
   }
 
   const [leadRows] = await rawDb.query(
-    `SELECT id FROM leads WHERE is_deleted = 0 AND (${conditions.join(" OR ")})`,
-    values
+    `SELECT id FROM leads WHERE is_deleted = 0 AND business_id = ? AND (${conditions.join(" OR ")})`,
+    [...values, Number(businessId)]
   );
 
   return (leadRows || []).map((row) => row.id);
@@ -41,7 +36,7 @@ export const getMyApplications = async (req, res) => {
     const userId = req.user.id;
     const lead = await getLeadForUser(userId);
     const leadId = lead?.id || null;
-    const leadIds = await getLeadIdsForUser(userId, req.user?.name, req.user?.email);
+    const leadIds = await getLeadIdsForUser(userId, req.user?.name, req.user?.email, req.user.businessId);
     const leadIdList = [...new Set([leadId, ...leadIds].filter(Boolean))];
 
     const query = `
@@ -230,8 +225,8 @@ export const uploadDocument = async (req, res) => {
 
     // ✅ Resolve doc_type name -> config_values id (same lookup as counsellor upload)
     const [configRows] = await rawDb.query(
-      'SELECT id FROM config_values WHERE type = "document_type" AND LOWER(name) = LOWER(?) AND is_deleted = 0',
-      [doc_type]
+      'SELECT id FROM config_values WHERE type = "document_type" AND LOWER(name) = LOWER(?) AND business_id = ? AND is_active = 1 AND is_deleted = 0',
+      [doc_type, lead.business_id]
     );
 
     if (!configRows || configRows.length === 0) {
@@ -242,9 +237,9 @@ export const uploadDocument = async (req, res) => {
 
     const [activeVaultDocs] = await rawDb.query(
       `SELECT d.id, cv.name FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
-       WHERE LOWER(TRIM(d.student_email))=LOWER(TRIM(?)) AND d.doc_value=? AND d.is_deleted=0
+       WHERE LOWER(TRIM(d.student_email))=LOWER(TRIM(?)) AND d.doc_value=? AND d.business_id=? AND d.is_deleted=0
         AND LOWER(d.status) NOT IN ('rejected') LIMIT 1`,
-      [lead.email, docValueId],
+      [lead.email, docValueId, lead.business_id],
     );
     if (activeVaultDocs?.[0]) {
       return res.status(409).json({ success: false, message: `Remove the previous ${activeVaultDocs[0].name || doc_type} first, then add the new one.` });
@@ -255,10 +250,10 @@ export const uploadDocument = async (req, res) => {
     // ✅ Student uploads go in as 'pending' — NOT auto-verified like counsellor uploads
     const [result] = await rawDb.query(
       `INSERT INTO student_documents
-        (student_id, student_email, application_id, doc_value, file_path, original_file_name, mime_type, size_bytes,
+        (student_id, student_email, application_id, business_id, doc_value, file_path, original_file_name, mime_type, size_bytes,
          status, uploaded_by, uploaded_by_id, uploaded_by_role, notes, created_at, updated_at)
-       VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, 'pending', 'student', ?, 'student', ?, NOW(), NOW())`,
-      [lead.id, lead.email, parseInt(application_id), docValueId, fileUrl, originalName, fileMime, fileSize, userId, notes || null]
+       VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, ?, 'pending', 'student', ?, 'student', ?, NOW(), NOW())`,
+      [lead.id, lead.email, parseInt(application_id), lead.business_id, docValueId, fileUrl, originalName, fileMime, fileSize, userId, notes || null]
     );
 
     const documentId = result.insertId;

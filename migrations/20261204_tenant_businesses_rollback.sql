@@ -1,0 +1,20 @@
+-- Run only if the new feature is being rolled back.
+-- Confirm the columns contain no business assignments first; this script refuses
+-- to proceed implicitly by requiring the operator to uncomment each DROP.
+-- SELECT COUNT(*) FROM users WHERE business_id IS NOT NULL;
+-- SELECT COUNT(*) FROM leads WHERE business_id IS NOT NULL;
+-- SELECT COUNT(*) FROM applications WHERE business_id IS NOT NULL;
+-- SELECT COUNT(*) FROM student_documents WHERE business_id IS NOT NULL;
+-- SELECT COUNT(*) FROM student_accounts WHERE business_id IS NOT NULL;
+-- SELECT COUNT(*) FROM counsellors WHERE business_id IS NOT NULL;
+-- SELECT COUNT(*) FROM processing_officers WHERE business_id IS NOT NULL;
+-- ALTER TABLE users DROP INDEX ix_users_business_id, DROP COLUMN business_id;
+-- ALTER TABLE leads DROP INDEX ix_leads_business_id, DROP COLUMN business_id;
+-- ALTER TABLE applications DROP INDEX ix_applications_business_id, DROP COLUMN business_id;
+-- ALTER TABLE student_documents DROP INDEX ix_student_documents_business_id, DROP COLUMN business_id;
+-- ALTER TABLE student_accounts DROP INDEX ix_student_accounts_business_id, DROP COLUMN business_id;
+-- ALTER TABLE counsellors DROP INDEX ix_counsellors_business_id, DROP COLUMN business_id;
+-- ALTER TABLE processing_officers DROP INDEX ix_processing_officers_business_id, DROP COLUMN business_id;
+-- DROP TABLE business_admin_invitations;
+-- ALTER TABLE users MODIFY COLUMN role ENUM('admin','counsellor','student','processing_officer') DEFAULT NULL;
+-- DROP TABLE businesses;

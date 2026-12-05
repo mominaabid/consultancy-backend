@@ -6,6 +6,7 @@ import { logApplicationActivity } from "../../services/applicationActivityLog.se
 import sseManager from "../../utils/sseManager.js";
 import { storeNotification } from "../../utils/notificationHelper.js";
 import { notifyDocumentUploaded } from "../../services/documentNotification.service.js";
+import { businessScope } from "../../utils/businessScope.js";
 import rawDb from "../../config/db.js";
 const { Document, Lead, User, Application } = db;
 
@@ -29,12 +30,50 @@ export async function getAllDocuments(req, res) {
       const [rows] = await rawDb.query(
         `SELECT d.*, 
                 l.name AS student_name, 
-                l.email AS student_email,
+                COALESCE(NULLIF(l.email, ''), u.email, d.student_email) AS student_email,
                 cv.name AS doc_type_name
          FROM student_documents d
-         INNER JOIN leads l ON l.id = d.student_id AND l.is_deleted = 0
+         LEFT JOIN leads l ON (l.id = d.student_id OR l.user_id = d.student_id) AND l.is_deleted = 0
+         LEFT JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
          LEFT JOIN config_values cv ON cv.id = d.doc_value
-         WHERE l.counsellor_id = ? AND d.is_deleted = 0
+         WHERE d.is_deleted = 0 AND EXISTS (
+           SELECT 1 FROM leads access_lead
+           LEFT JOIN users access_user ON access_user.id=access_lead.user_id AND access_user.is_deleted=0
+           WHERE access_lead.is_deleted=0 AND access_lead.counsellor_id=?
+             AND (
+               d.business_id=access_lead.business_id
+               OR (d.business_id IS NULL AND (
+                 d.student_id=access_lead.id
+                 OR (access_lead.user_id IS NOT NULL AND d.student_id=access_lead.user_id)
+                 OR EXISTS (
+                   SELECT 1 FROM applications a
+                   WHERE a.is_deleted=0
+                     AND (a.business_id=access_lead.business_id OR a.business_id IS NULL)
+                     AND (a.lead_id=access_lead.id OR (access_lead.user_id IS NOT NULL AND a.user_id=access_lead.user_id))
+                     AND (a.id=d.application_id OR EXISTS (
+                       SELECT 1 FROM application_document_links adl
+                       WHERE adl.application_id=a.id AND adl.document_id=d.id
+                     ))
+                 )
+               ))
+             )
+             AND (
+               d.student_id=access_lead.id
+               OR (access_lead.user_id IS NOT NULL AND d.student_id=access_lead.user_id)
+               OR LOWER(TRIM(d.student_email))=LOWER(TRIM(COALESCE(NULLIF(access_lead.email,''), access_user.email)))
+               OR (access_user.email IS NOT NULL AND LOWER(TRIM(d.student_email))=LOWER(TRIM(access_user.email)))
+               OR EXISTS (
+                 SELECT 1 FROM applications a
+                 WHERE a.is_deleted=0
+                   AND (a.business_id=access_lead.business_id OR a.business_id IS NULL)
+                   AND (a.lead_id=access_lead.id OR (access_lead.user_id IS NOT NULL AND a.user_id=access_lead.user_id))
+                   AND (a.id=d.application_id OR EXISTS (
+                     SELECT 1 FROM application_document_links adl
+                     WHERE adl.application_id=a.id AND adl.document_id=d.id
+                   ))
+               )
+             )
+         )
          ORDER BY d.created_at DESC`,
         [counsellorRecordId]
       );
@@ -60,7 +99,7 @@ export async function getAllDocuments(req, res) {
       const [rows] = await rawDb.query(
         `SELECT d.*,
                 l.name AS student_name,
-                COALESCE(NULLIF(l.email, ''), d.student_email) AS student_email,
+                COALESCE(NULLIF(l.email, ''), u.email, d.student_email) AS student_email,
                 cv.name AS doc_type_name,
                 COALESCE((
                   SELECT JSON_ARRAYAGG(adl.application_id)
@@ -68,7 +107,8 @@ export async function getAllDocuments(req, res) {
                   WHERE adl.document_id = d.id
                 ), JSON_ARRAY()) AS application_ids
          FROM student_documents d
-         LEFT JOIN leads l ON l.id = d.student_id AND l.is_deleted = 0
+         LEFT JOIN leads l ON (l.id = d.student_id OR l.user_id = d.student_id) AND l.is_deleted = 0
+         LEFT JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
          LEFT JOIN config_values cv ON cv.id = d.doc_value
          WHERE d.is_deleted = 0
            AND EXISTS (
@@ -79,7 +119,36 @@ export async function getAllDocuments(req, res) {
              WHERE access_lead.is_deleted = 0
                AND (
                  d.student_id = access_lead.id
+                 OR (access_lead.user_id IS NOT NULL AND d.student_id=access_lead.user_id)
                  OR LOWER(TRIM(d.student_email)) = LOWER(TRIM(COALESCE(NULLIF(access_lead.email, ''), access_user.email)))
+                 OR (access_user.email IS NOT NULL AND LOWER(TRIM(d.student_email))=LOWER(TRIM(access_user.email)))
+                 OR EXISTS (
+                   SELECT 1 FROM applications owned_app
+                   WHERE owned_app.is_deleted=0
+                     AND (owned_app.business_id=access_lead.business_id OR owned_app.business_id IS NULL)
+                     AND (owned_app.lead_id=access_lead.id OR (access_lead.user_id IS NOT NULL AND owned_app.user_id=access_lead.user_id))
+                     AND (owned_app.id=d.application_id OR EXISTS (
+                       SELECT 1 FROM application_document_links adl
+                       WHERE adl.application_id=owned_app.id AND adl.document_id=d.id
+                     ))
+                 )
+               )
+               AND (
+                 d.business_id=access_lead.business_id
+                 OR (d.business_id IS NULL AND (
+                   d.student_id=access_lead.id
+                   OR (access_lead.user_id IS NOT NULL AND d.student_id=access_lead.user_id)
+                   OR EXISTS (
+                     SELECT 1 FROM applications owned_app
+                     WHERE owned_app.is_deleted=0
+                       AND (owned_app.business_id=access_lead.business_id OR owned_app.business_id IS NULL)
+                       AND (owned_app.lead_id=access_lead.id OR (access_lead.user_id IS NOT NULL AND owned_app.user_id=access_lead.user_id))
+                       AND (owned_app.id=d.application_id OR EXISTS (
+                         SELECT 1 FROM application_document_links adl
+                         WHERE adl.application_id=owned_app.id AND adl.document_id=d.id
+                       ))
+                   )
+                 ))
                )
                AND (
                  access_lead.assigned_processing_officer_id = ?
@@ -102,17 +171,20 @@ export async function getAllDocuments(req, res) {
       })));
     }
 
-    // Admin: see everything
+    // Admins are limited to their business; Super Admin remains tenant-wide.
+    const scope = businessScope(req, "d");
     const [rows] = await rawDb.query(
       `SELECT d.*, 
               l.name AS student_name, 
-              l.email AS student_email,
+              COALESCE(NULLIF(l.email, ''), u.email, d.student_email) AS student_email,
               cv.name AS doc_type_name
        FROM student_documents d
-       LEFT JOIN leads l ON l.id = d.student_id
+       LEFT JOIN leads l ON (l.id = d.student_id OR l.user_id = d.student_id) AND l.is_deleted = 0
+       LEFT JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
        LEFT JOIN config_values cv ON cv.id = d.doc_value
-       WHERE d.is_deleted = 0
-       ORDER BY d.created_at DESC`
+       WHERE d.is_deleted = 0 AND ${scope.sql}
+       ORDER BY d.created_at DESC`,
+      scope.params
     );
     res.json(rows);
   } catch (error) {
@@ -144,7 +216,7 @@ export async function verifyDocument(req, res) {
     );
 
     const lead = leadRows?.[0];
-    const isAdmin = req.user.role === "admin";
+    const isAdmin = ["admin", "super_admin"].includes(req.user.role);
 
     // ✅ NOTE: lead.counsellor_id stores the COUNSELLORS-table record ID,
     // NOT the users-table ID. We must resolve the logged-in counsellor's own
@@ -244,7 +316,7 @@ export async function rejectDocument(req, res) {
     );
 
     const lead = leadRows?.[0];
-    const isAdmin = req.user.role === "admin";
+    const isAdmin = ["admin", "super_admin"].includes(req.user.role);
 
     // ✅ NOTE: lead.counsellor_id stores the COUNSELLORS-table record ID,
     // NOT the users-table ID. We must resolve the logged-in counsellor's own
@@ -417,8 +489,8 @@ const [configRows] = await rawDb.query(
   `SELECT id FROM config_values 
    WHERE type = "document_type" 
    AND (LOWER(name) = LOWER(?) OR LOWER(REPLACE(name, ' ', '_')) = LOWER(?))
-   AND is_deleted = 0`,
-  [doc_type, doc_type]
+   AND business_id = ? AND is_active = 1 AND is_deleted = 0`,
+  [doc_type, doc_type, lead.business_id]
 );
 
 if (!configRows || configRows.length === 0) {
@@ -429,9 +501,9 @@ const docValueId = configRows[0].id;
 
     const [existingVaultDocs] = await rawDb.query(
       `SELECT cv.name FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
-       WHERE LOWER(TRIM(d.student_email))=LOWER(TRIM(?)) AND d.doc_value=? AND d.is_deleted=0
+       WHERE LOWER(TRIM(d.student_email))=LOWER(TRIM(?)) AND d.doc_value=? AND d.business_id=? AND d.is_deleted=0
         AND LOWER(d.status) NOT IN ('rejected') LIMIT 1`,
-      [lead.email, docValueId],
+      [lead.email, docValueId, lead.business_id],
     );
     if (existingVaultDocs?.[0]) {
       return res.status(409).json({ message: `Remove the previous ${existingVaultDocs[0].name || doc_type} first, then add the new one.` });
@@ -477,15 +549,16 @@ const docValueId = configRows[0].id;
   // ✅ Insert document
     const [docResult] = await rawDb.query(
       `INSERT INTO student_documents 
-        (student_id, student_email, application_id, doc_value, file_path, original_file_name, mime_type, size_bytes, status,
+        (student_id, student_email, application_id, business_id, doc_value, file_path, original_file_name, mime_type, size_bytes, status,
          uploaded_by, uploaded_by_id, uploaded_by_role, notes,
          is_collective, collective_doc_ids, is_received,
          created_at, updated_at) 
-       VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+       VALUES (?, LOWER(TRIM(?)), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
       [
         lead.id,
         lead.email,
         parseInt(application_id),
+        lead.business_id,
         docValueId,
         fileUrl,
         originalName,

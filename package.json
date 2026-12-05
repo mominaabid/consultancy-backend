@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
+    "migrate:business-usernames": "node scripts/migrateBusinessUsernames.js",
     "test": "node --test src/**/*.test.js"
   },
   "dependencies": {

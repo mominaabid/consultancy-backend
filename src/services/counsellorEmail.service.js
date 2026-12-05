@@ -1,6 +1,6 @@
-import { Resend } from "resend";
+import { createBrandedResend } from "./brandedEmail.service.js";
 
-const resend = new Resend(process.env.RESEND_API_KEY);
+const resend = createBrandedResend(process.env.RESEND_API_KEY);
 const FROM_EMAIL = process.env.RESEND_FROM_EMAIL || "onboarding@resend.dev";
 
 function emailShell({ preheader = "", bodyHtml }) {

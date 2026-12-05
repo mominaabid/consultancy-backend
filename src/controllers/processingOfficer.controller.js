@@ -5,6 +5,7 @@ import rawDb from "../config/db.js";
 import { logActivity } from "../services/activityLog.service.js";
 import { sendProcessingOfficerPasswordSetupEmail } from "../services/processingOfficerEmail.service.js";
 import jwt from "jsonwebtoken";
+import { businessScope, businessScopedWhere } from "../utils/businessScope.js";
 
 const { ProcessingOfficer, User } = db;
 
@@ -17,6 +18,10 @@ export async function createProcessingOfficer(req, res) {
   try {
     const { name, father_name, email, phone, cnic, address, status } =
       req.body;
+    const businessId = Number(req.user.businessId);
+    const normalizedEmail = String(email || "").trim().toLowerCase();
+    const normalizedPhone = String(phone || "").trim();
+    const normalizedCnic = String(cnic || "").replace(/\D/g, "") || null;
 
     if (!emailRegex.test(email)) {
       return res.status(400).json({
@@ -27,7 +32,7 @@ export async function createProcessingOfficer(req, res) {
 
     if (cnic) {
       const existingCnic = await ProcessingOfficer.findOne({
-        where: { cnic, is_deleted: false },
+        where: { cnic: normalizedCnic, business_id: businessId, is_deleted: false },
       });
       if (existingCnic) {
         return res.status(400).json({
@@ -39,7 +44,7 @@ export async function createProcessingOfficer(req, res) {
 
     if (phone) {
       const existingPhone = await ProcessingOfficer.findOne({
-        where: { phone, is_deleted: false },
+        where: { phone: normalizedPhone, business_id: businessId, is_deleted: false },
       });
       if (existingPhone) {
         return res.status(400).json({
@@ -50,7 +55,7 @@ export async function createProcessingOfficer(req, res) {
     }
 
     const existingUser = await User.findOne({
-      where: { email, is_deleted: false },
+      where: { email: normalizedEmail, business_id: businessId, is_deleted: false },
     });
     if (existingUser) {
       return res.status(400).json({
@@ -59,10 +64,18 @@ export async function createProcessingOfficer(req, res) {
       });
     }
 
+    const duplicateIdentity = normalizedPhone ? await User.findOne({ where: { business_id: businessId, identity_phone: normalizedPhone, is_deleted: 0 } }) : null;
+    if (duplicateIdentity) return res.status(409).json({ success: false, field: "phone", message: "This phone number is already used in this business." });
+    const duplicateCnic = normalizedCnic ? await User.findOne({ where: { business_id: businessId, identity_cnic: normalizedCnic, is_deleted: 0 } }) : null;
+    if (duplicateCnic) return res.status(409).json({ success: false, field: "cnic", message: "This CNIC is already used in this business." });
+
     const user = await User.create({
       name,
-      email,
+      email: normalizedEmail,
+      identity_phone: normalizedPhone || null,
+      identity_cnic: normalizedCnic,
       role: "processing_officer",
+      business_id: businessId,
       is_active: false,
     });
 
@@ -70,11 +83,12 @@ export async function createProcessingOfficer(req, res) {
       user_id: user.id,
       name,
       father_name,
-      email,
-      phone,
-      cnic,
+      email: normalizedEmail,
+      phone: normalizedPhone,
+      cnic: normalizedCnic,
       address,
       role: "processing_officer",
+      business_id: businessId,
       status: status || "active",
     });
 
@@ -86,7 +100,7 @@ export async function createProcessingOfficer(req, res) {
 
     const setupLink = `${process.env.FRONTEND_URL}/processingOfficer/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${token}`;
 
-    await sendProcessingOfficerPasswordSetupEmail({ name, email, setupLink });
+    await sendProcessingOfficerPasswordSetupEmail({ name, email, username: user.username, companyCode: req.tenant.code, setupLink });
 
     if (req.user) {
       await logActivity({
@@ -103,7 +117,7 @@ export async function createProcessingOfficer(req, res) {
     return res.status(201).json({
       success: true,
       message: "Processing officer created successfully. Setup email sent.",
-      data: officer,
+      data: { ...officer, username: user.username },
     });
   } catch (error) {
     console.error("❌ Create processing officer error:", error);
@@ -116,6 +130,7 @@ export async function createProcessingOfficer(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function getAllProcessingOfficers(req, res) {
   try {
+    const scope = businessScope(req, "p");
     const [officers] = await rawDb.query(`
       SELECT
         p.id as officer_id,
@@ -130,12 +145,13 @@ export async function getAllProcessingOfficers(req, res) {
         p.profile_image,
         u.id as user_id,
         u.email as user_email,
+        u.username,
         u.is_active
       FROM processing_officers p
       LEFT JOIN users u ON p.user_id = u.id
-      WHERE p.is_deleted = 0
+      WHERE p.is_deleted = 0 AND ${scope.sql}
       ORDER BY p.name
-    `);
+    `, scope.params);
 
     if (!officers || officers.length === 0) {
       return res.json({ success: true, data: { officers: [] } });
@@ -156,6 +172,7 @@ export async function getAllProcessingOfficers(req, res) {
         profile_image: o.profile_image || null,
         user_id: o.user_id,
         user_email: o.user_email,
+        username: o.username,
         is_active: o.is_active || 0,
       }));
 
@@ -191,11 +208,12 @@ export async function getProcessingOfficerById(req, res) {
         p.profile_image,
         u.id as user_id,
         u.email as user_email,
+        u.username,
         u.is_active
        FROM processing_officers p
        LEFT JOIN users u ON p.user_id = u.id
-       WHERE p.id = ? AND p.is_deleted = 0`,
-      [id],
+      WHERE p.id = ? AND p.is_deleted = 0 AND (${businessScope(req, "p").sql})`,
+      [id, ...businessScope(req, "p").params],
     );
     const officer = rows?.[0];
 
@@ -222,7 +240,7 @@ export async function getProcessingOfficerById(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function updateProcessingOfficer(req, res) {
   try {
-    const officer = await ProcessingOfficer.findByPk(req.params.id);
+    const officer = await ProcessingOfficer.findOne({ where: businessScopedWhere(req, req.params.id) });
 
     if (!officer) {
       return res.status(404).json({
@@ -240,7 +258,7 @@ export async function updateProcessingOfficer(req, res) {
 
     if (req.body.email) {
       const existing = await ProcessingOfficer.findOne({
-        where: { email: req.body.email, is_deleted: false },
+        where: { email: String(req.body.email).trim().toLowerCase(), business_id: officer.business_id, is_deleted: false },
       });
       if (existing && existing.id !== officer.id) {
         return res.status(400).json({
@@ -252,7 +270,7 @@ export async function updateProcessingOfficer(req, res) {
 
     if (req.body.phone) {
       const existing = await ProcessingOfficer.findOne({
-        where: { phone: req.body.phone, is_deleted: false },
+        where: { phone: String(req.body.phone).trim(), business_id: officer.business_id, is_deleted: false },
       });
       if (existing && existing.id !== officer.id) {
         return res.status(400).json({
@@ -264,7 +282,7 @@ export async function updateProcessingOfficer(req, res) {
 
     if (req.body.cnic) {
       const existing = await ProcessingOfficer.findOne({
-        where: { cnic: req.body.cnic, is_deleted: false },
+        where: { cnic: String(req.body.cnic).replace(/\D/g, ""), business_id: officer.business_id, is_deleted: false },
       });
       if (existing && existing.id !== officer.id) {
         return res.status(400).json({
@@ -272,6 +290,22 @@ export async function updateProcessingOfficer(req, res) {
           message: "Processing officer with this CNIC already exists",
         });
       }
+    }
+
+    const normalizedUpdateEmail = req.body.email ? String(req.body.email).trim().toLowerCase() : null;
+    if (normalizedUpdateEmail) {
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND LOWER(TRIM(email)) = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [officer.business_id, normalizedUpdateEmail, officer.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "email", message: "This email is already used in this business." });
+    }
+    const updatePhone = req.body.phone === undefined ? null : String(req.body.phone).trim();
+    if (updatePhone) {
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND identity_phone = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [officer.business_id, updatePhone, officer.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "phone", message: "This phone number is already used in this business." });
+    }
+    const updateCnic = req.body.cnic === undefined ? null : String(req.body.cnic).replace(/\D/g, "");
+    if (updateCnic) {
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND identity_cnic = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [officer.business_id, updateCnic, officer.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "cnic", message: "This CNIC is already used in this business." });
     }
 
     const oldEmail = officer.email;
@@ -288,17 +322,24 @@ export async function updateProcessingOfficer(req, res) {
       }
     });
 
-    await ProcessingOfficer.update(req.body, { where: { id: officer.id } });
+    const { business_id: _ignoredBusinessId, ...officerUpdates } = req.body;
+    if (officerUpdates.email) officerUpdates.email = String(officerUpdates.email).trim().toLowerCase();
+    if (officerUpdates.phone) officerUpdates.phone = String(officerUpdates.phone).trim();
+    if (officerUpdates.cnic) officerUpdates.cnic = String(officerUpdates.cnic).replace(/\D/g, "");
+    await ProcessingOfficer.update(officerUpdates, { where: businessScopedWhere(req, officer.id) });
 
     const updateUserData = {
       name: req.body.name || officer.name,
-      email: req.body.email || officer.email,
+      email: req.body.email ? String(req.body.email).trim().toLowerCase() : officer.email,
+      identity_phone: req.body.phone !== undefined ? String(req.body.phone).trim() || null : undefined,
+      identity_cnic: req.body.cnic !== undefined ? String(req.body.cnic).replace(/\D/g, "") || null : undefined,
     };
     if (req.body.status !== undefined) {
       updateUserData.is_active = req.body.status === "active";
     }
 
-    await User.update(updateUserData, { where: { email: oldEmail } });
+    Object.keys(updateUserData).forEach((key) => updateUserData[key] === undefined && delete updateUserData[key]);
+    await User.update(updateUserData, { where: { id: officer.user_id, business_id: officer.business_id } });
 
     if (req.user) {
       await logActivity({
@@ -314,7 +355,7 @@ export async function updateProcessingOfficer(req, res) {
       });
     }
 
-    const updatedOfficer = await ProcessingOfficer.findByPk(officer.id);
+    const updatedOfficer = await ProcessingOfficer.findOne({ where: businessScopedWhere(req, officer.id) });
     const [userData] = await rawDb.query(
       "SELECT id, name, email, is_active FROM users WHERE id = ?",
       [updatedOfficer.user_id],
@@ -336,7 +377,7 @@ export async function updateProcessingOfficer(req, res) {
 // ──────────────────────────────────────────────────────────────────────────────
 export async function deleteProcessingOfficer(req, res) {
   try {
-    const officer = await ProcessingOfficer.findByPk(req.params.id);
+    const officer = await ProcessingOfficer.findOne({ where: businessScopedWhere(req, req.params.id) });
     if (!officer) {
       return res.status(404).json({
         success: false,
@@ -346,7 +387,7 @@ export async function deleteProcessingOfficer(req, res) {
 
     await ProcessingOfficer.update(
       { is_deleted: true, status: "inactive" },
-      { where: { id: officer.id } },
+      { where: businessScopedWhere(req, officer.id) },
     );
 
     try {
@@ -365,12 +406,12 @@ export async function deleteProcessingOfficer(req, res) {
 
     // Unassign from any leads/applications this officer owned.
     await rawDb.query(
-      "UPDATE leads SET assigned_processing_officer_id = NULL WHERE assigned_processing_officer_id = ?",
-      [officer.id],
+      `UPDATE leads SET assigned_processing_officer_id = NULL WHERE assigned_processing_officer_id = ? AND (${businessScope(req, "leads").sql})`,
+      [officer.id, ...businessScope(req, "leads").params],
     );
     await rawDb.query(
-      "UPDATE applications SET processing_officer_id = NULL WHERE processing_officer_id = ?",
-      [officer.id],
+      `UPDATE applications SET processing_officer_id = NULL WHERE processing_officer_id = ? AND (${businessScope(req, "applications").sql})`,
+      [officer.id, ...businessScope(req, "applications").params],
     );
 
     if (req.user) {

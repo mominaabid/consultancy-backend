@@ -7,6 +7,7 @@ import {
 } from "../../services/email.service.js";
 import { storeNotification } from "../../utils/notificationHelper.js";
 import sseManager from "../../utils/sseManager.js";
+import { businessScope } from "../../utils/businessScope.js";
 
 // Simple currency formatter for PKR
 const formatCurrency = (amount) => {
@@ -22,6 +23,8 @@ const formatNotificationRupees = (amount) =>
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
+
+const isAdminRole = (role) => role === "admin" || role === "super_admin";
 
 // ==================== HELPERS ====================
 
@@ -39,9 +42,9 @@ const getCurrentBalance = async (applicationId) => {
   return app && app.length > 0 ? parseFloat(app[0].consultancy_fee) : 0;
 };
 
-const getAdminEmails = async () => {
+const getAdminEmails = async (businessId) => {
   const [admins] = await rawDb.query(
-    'SELECT email FROM users WHERE role = "admin" AND is_deleted = 0'
+    'SELECT email FROM users WHERE role = "admin" AND is_deleted = 0 AND business_id = ?', [businessId]
   );
   return admins.map((admin) => admin.email).filter((email) => email);
 };
@@ -105,7 +108,8 @@ export const getApplicationsForAccounts = async (req, res) => {
     let query = '';
     let params = [];
 
-    if (userRole === "admin") {
+    if (isAdminRole(userRole)) {
+      const scope = businessScope(req, "a");
       query = `
         SELECT 
           a.id as applicationId,
@@ -124,10 +128,10 @@ export const getApplicationsForAccounts = async (req, res) => {
         FROM applications a
         LEFT JOIN leads l ON l.id = a.lead_id
         LEFT JOIN universities u ON u.id = a.university_id
-        WHERE a.is_deleted = 0
+        WHERE a.is_deleted = 0 AND ${scope.sql}
         ORDER BY l.name ASC
       `;
-      params = [];
+      params = [...scope.params];
     } else if (userRole === "counsellor") {
       const counsellorId = await getCounsellorIdForUser(userId);
       if (!counsellorId) {
@@ -234,8 +238,8 @@ export const createTransaction = async (req, res) => {
     const paid = parseFloat(paid_amount);
 
     const [appRows] = await rawDb.query(
-      'SELECT * FROM applications WHERE id = ? AND is_deleted = 0',
-      [application_id]
+      `SELECT * FROM applications WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+      [application_id, ...businessScope(req).params]
     );
     if (!appRows || appRows.length === 0) {
       return res.status(404).json({ success: false, message: "Application not found" });
@@ -244,7 +248,7 @@ export const createTransaction = async (req, res) => {
 
     // Permission Check
     let hasAccess = false;
-    if (userRole === "admin") {
+    if (isAdminRole(userRole)) {
       hasAccess = true;
     } else if (userRole === "counsellor") {
       const counsellorId = await getCounsellorIdForUser(userId);
@@ -296,8 +300,8 @@ export const createTransaction = async (req, res) => {
 
     const [result] = await rawDb.query(
       `INSERT INTO student_accounts 
-        (invoice_no, student_id, user_id, application_id, transaction_type_id, debit, credit, balance, date, description, created_at, updated_at) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+        (invoice_no, student_id, user_id, application_id, transaction_type_id, debit, credit, balance, date, description, business_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
       [
         invoiceNo,
         application.user_id,
@@ -309,6 +313,7 @@ export const createTransaction = async (req, res) => {
         newBalance,
         date,
         description || "Consultancy fee payment",
+        application.business_id ?? req.user.businessId ?? null,
       ]
     );
 
@@ -322,7 +327,7 @@ export const createTransaction = async (req, res) => {
     // Notifications
     const { studentName, appReference, userId: studentUserId } = await getStudentAndAppDetails(application_id);
 
-    if (userRole === "admin" || userRole === "counsellor") {
+    if (isAdminRole(userRole) || userRole === "counsellor") {
       const message = `Payment Credited: ${formatCurrency(paid)} for application ${appReference}. Date: ${new Date(date).toLocaleString()}`;
 
       await storeNotification(studentUserId, "payment_credited", message, {
@@ -347,7 +352,8 @@ export const createTransaction = async (req, res) => {
       });
     } else if (userRole === "student") {
       const [adminUsers] = await rawDb.query(
-        'SELECT id, name, email FROM users WHERE role = "admin" AND is_deleted = 0'
+        'SELECT id, name, email FROM users WHERE role = "admin" AND is_deleted = 0 AND business_id = ?',
+        [application.business_id]
       );
 
       const message = `Payment Received: ${formatCurrency(paid)} from student ${studentName} for application ${appReference}. Date: ${new Date(date).toLocaleString()}`;
@@ -376,7 +382,7 @@ export const createTransaction = async (req, res) => {
       }
     }
 
-    if (userRole === "admin") {
+    if (isAdminRole(userRole)) {
       try {
         const [leadRows] = await rawDb.query(
           'SELECT name, email FROM leads WHERE user_id = ? AND is_deleted = 0',
@@ -399,7 +405,7 @@ export const createTransaction = async (req, res) => {
 
         const previousBalance = currentBalance;
         const remainingBalance = newBalance;
-        const adminEmails = await getAdminEmails();
+        const adminEmails = await getAdminEmails(application.business_id);
 
         await sendCreditNotificationEmail({
           studentName,
@@ -436,7 +442,7 @@ export const createDebitTransaction = async (req, res) => {
     const { application_id, debit_amount, date, description } = req.body;
     const userRole = req.user.role;
 
-    if (userRole !== "admin") {
+    if (!isAdminRole(userRole)) {
       return res.status(403).json({
         success: false,
         message: "Access denied. Only admin can debit fees.",
@@ -459,8 +465,8 @@ export const createDebitTransaction = async (req, res) => {
     const debit = parseFloat(debit_amount);
 
     const [appRows] = await rawDb.query(
-      'SELECT * FROM applications WHERE id = ? AND is_deleted = 0',
-      [application_id]
+      `SELECT * FROM applications WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+      [application_id, ...businessScope(req).params]
     );
     if (!appRows || appRows.length === 0) {
       return res.status(404).json({ success: false, message: "Application not found" });
@@ -482,8 +488,8 @@ export const createDebitTransaction = async (req, res) => {
 
     const [result] = await rawDb.query(
       `INSERT INTO student_accounts 
-        (invoice_no, student_id, user_id, application_id, debit, credit, balance, date, description, created_at, updated_at) 
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+        (invoice_no, student_id, user_id, application_id, debit, credit, balance, date, description, business_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
       [
         invoiceNo,
         application.user_id,
@@ -494,6 +500,7 @@ export const createDebitTransaction = async (req, res) => {
         newBalance,
         date,
         description || "Additional fee charged",
+        application.business_id ?? req.user.businessId ?? null,
       ]
     );
 
@@ -591,7 +598,7 @@ const getCurrentBalanceForLead = async (leadId) => {
 };
 
 async function assertLeadAccountAccess(lead, userRole, userId) {
-  if (userRole === "admin") return true;
+  if (isAdminRole(userRole)) return true;
   if (userRole === "counsellor") {
     const counsellorId = await getCounsellorIdForUser(userId);
     return !!counsellorId && lead.counsellor_id === counsellorId;
@@ -614,9 +621,9 @@ export const getLeadsForAccounts = async (req, res) => {
              COALESCE((SELECT SUM(credit) FROM student_accounts WHERE lead_id = l.id), 0) AS totalPaid,
              COALESCE((SELECT SUM(debit) FROM student_accounts WHERE lead_id = l.id), 0) AS totalDebited
       FROM leads l
-      WHERE l.is_deleted = 0
+      WHERE l.is_deleted = 0 AND ${businessScope(req, "l").sql}
     `;
-    const params = [];
+    const params = businessScope(req, "l").params;
 
     if (userRole === "counsellor") {
       const counsellorId = await getCounsellorIdForUser(userId);
@@ -626,7 +633,7 @@ export const getLeadsForAccounts = async (req, res) => {
     } else if (userRole === "student") {
       sql += " AND l.user_id = ?";
       params.push(userId);
-    } else if (userRole !== "admin") {
+    } else if (!isAdminRole(userRole)) {
       return res.status(403).json({ success: false, message: "Access denied" });
     }
 
@@ -667,8 +674,8 @@ export const createLeadTransaction = async (req, res) => {
     const paid = parseFloat(paid_amount);
 
     const [leadRows] = await rawDb.query(
-      "SELECT * FROM leads WHERE id = ? AND is_deleted = 0",
-      [lead_id],
+      `SELECT * FROM leads WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+      [lead_id, ...businessScope(req).params],
     );
     if (!leadRows || leadRows.length === 0) {
       return res.status(404).json({ success: false, message: "Lead not found" });
@@ -707,7 +714,7 @@ export const createLeadTransaction = async (req, res) => {
 
     const [accountTx] = await rawDb.query("SELECT * FROM student_accounts WHERE id = ?", [result.insertId]);
 
-    if (lead.user_id && (userRole === "admin" || userRole === "counsellor")) {
+    if (lead.user_id && (isAdminRole(userRole) || userRole === "counsellor")) {
       const message = `Payment Credited: ${formatCurrency(paid)} for Lead #${lead.id}. Date: ${new Date(date).toLocaleString()}`;
       await storeNotification(lead.user_id, "payment_credited", message, {
         leadId: lead.id, amount: paid, transactionDate: date,
@@ -737,7 +744,7 @@ export const createLeadDebitTransaction = async (req, res) => {
     const { lead_id, debit_amount, date, description } = req.body;
     const userRole = req.user.role;
 
-    if (userRole !== "admin") {
+    if (!isAdminRole(userRole)) {
       return res.status(403).json({ success: false, message: "Access denied. Only admin can debit fees." });
     }
     if (!lead_id) {
@@ -753,8 +760,8 @@ export const createLeadDebitTransaction = async (req, res) => {
     const debit = parseFloat(debit_amount);
 
     const [leadRows] = await rawDb.query(
-      "SELECT * FROM leads WHERE id = ? AND is_deleted = 0",
-      [lead_id],
+      `SELECT * FROM leads WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+      [lead_id, ...businessScope(req).params],
     );
     if (!leadRows || leadRows.length === 0) {
       return res.status(404).json({ success: false, message: "Lead not found" });
@@ -815,8 +822,8 @@ export const getTransactionsByApplication = async (req, res) => {
     const userId = req.user.id;
 
     const [appRows] = await rawDb.query(
-      'SELECT * FROM applications WHERE id = ? AND is_deleted = 0',
-      [applicationId]
+      `SELECT * FROM applications WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+      [applicationId, ...businessScope(req).params]
     );
     if (!appRows || appRows.length === 0) {
       return res.status(404).json({ success: false, message: "Application not found" });
@@ -824,7 +831,7 @@ export const getTransactionsByApplication = async (req, res) => {
     const application = appRows[0];
 
     let hasAccess = false;
-    if (userRole === "admin") {
+    if (isAdminRole(userRole)) {
       hasAccess = true;
     } else if (userRole === "counsellor") {
       const counsellorId = await getCounsellorIdForUser(userId);
@@ -880,8 +887,8 @@ export const getTransactionsByLead = async (req, res) => {
     const userId = req.user.id;
 
     const [leadRows] = await rawDb.query(
-      "SELECT * FROM leads WHERE id = ? AND is_deleted = 0",
-      [leadId],
+      `SELECT * FROM leads WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+      [leadId, ...businessScope(req).params],
     );
     if (!leadRows || leadRows.length === 0) {
       return res.status(404).json({ success: false, message: "Lead not found" });
@@ -916,8 +923,8 @@ export const getApplicationBalance = async (req, res) => {
     const userId = req.user.id;
 
     const [appRows] = await rawDb.query(
-      'SELECT * FROM applications WHERE id = ? AND is_deleted = 0',
-      [applicationId]
+      `SELECT * FROM applications WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+      [applicationId, ...businessScope(req).params]
     );
     if (!appRows || appRows.length === 0) {
       return res.status(404).json({ success: false, message: "Application not found" });
@@ -925,7 +932,7 @@ export const getApplicationBalance = async (req, res) => {
     const application = appRows[0];
 
     let hasAccess = false;
-    if (userRole === "admin") {
+    if (isAdminRole(userRole)) {
       hasAccess = true;
     } else if (userRole === "counsellor") {
       const counsellorId = await getCounsellorIdForUser(userId);
@@ -985,9 +992,10 @@ export const getAllTransactions = async (req, res) => {
     }
 
     // Admin - Get ALL transactions
-    if (userRole === "admin") {
+    if (isAdminRole(userRole)) {
+      const scope = businessScope(req);
       const [transactions] = await rawDb.query(
-        'SELECT * FROM student_accounts ORDER BY date ASC, id ASC'
+        `SELECT * FROM student_accounts WHERE ${scope.sql} ORDER BY date ASC, id ASC`, scope.params
       );
 
       if (!transactions || transactions.length === 0) {

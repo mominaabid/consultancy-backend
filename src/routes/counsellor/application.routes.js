@@ -21,7 +21,7 @@ const router = express.Router();
 router.use(auth);
 
 router.use((req, res, next) => {
-  if (req.user.role !== "counsellor" && req.user.role !== "admin") {
+  if (!["counsellor", "admin", "super_admin"].includes(req.user.role)) {
     return res
       .status(403)
       .json({ message: "Access denied. Counsellor or admin only." });

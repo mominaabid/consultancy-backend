@@ -1,5 +1,6 @@
 // src/utils/notificationHelper.js
 import db from "../models/mysql/index.js";
+import rawDb from "../config/db.js";
 
 export async function storeNotification(userId, type, message, metadata = {}) {
     if (!userId) {
@@ -7,8 +8,11 @@ export async function storeNotification(userId, type, message, metadata = {}) {
     }
 
     try {
+        const [users] = await rawDb.query("SELECT business_id FROM users WHERE id = ? LIMIT 1", [userId]);
+        const businessId = users?.[0]?.business_id ?? metadata.businessId ?? null;
         const notification = await db.Notification.create({
             user_id: userId,
+            business_id: businessId,
             type,
             message,
             metadata: JSON.stringify(metadata),

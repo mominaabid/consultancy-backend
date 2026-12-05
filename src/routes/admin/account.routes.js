@@ -22,7 +22,7 @@ router.use(auth, requireModule("accounts"));
 // Payments are admin-managed only — counsellors can view accounts (per the
 // module-visibility gate above) but may not record/charge a transaction.
 const adminOnly = (req, res, next) => {
-  if (req.user.role !== "admin") {
+  if (!["admin", "super_admin"].includes(req.user.role)) {
     return res.status(403).json({ message: "Access denied. Admin only." });
   }
   next();

@@ -1,18 +1,23 @@
 // src/controllers/university.controller.js
 import rawDb from "../config/db.js";
 
+const scoped = (req, alias) => req.user?.businessId == null
+    ? { sql: "1 = 1", params: [] }
+    : { sql: `(${alias}.business_id = ? OR ${alias}.business_id IS NULL)`, params: [Number(req.user.businessId)] };
+
 // ✅ Get all universities (exclude soft deleted)
 export async function getUniversities(req, res) {
     try {
         const { country_id, city_id, search } = req.query;
-        const isAdmin = req.user?.role === 'admin';
+        const isAdmin = req.user?.role === 'admin' || req.user?.role === 'super_admin';
+        const scope = scoped(req, "u");
         
         let sql = `
             SELECT u.*, co.name as country_name, ci.name as city_name 
             FROM universities u
             LEFT JOIN countries co ON u.country_id = co.id
             LEFT JOIN cities ci ON u.city_id = ci.id
-            WHERE u.is_deleted = 0
+            WHERE u.is_deleted = 0 AND ${scope.sql}
         `;
         const params = [];
         
@@ -33,9 +38,9 @@ export async function getUniversities(req, res) {
             params.push(`%${search}%`);
         }
         
-        sql += ' ORDER BY u.ranking ASC, u.name';
+        sql += ' ORDER BY (u.business_id IS NULL), u.ranking ASC, u.name';
         
-        const [universities] = await rawDb.query(sql, params);
+        const [universities] = await rawDb.query(sql, [...scope.params, ...params]);
         
         
         res.json({
@@ -61,8 +66,8 @@ export async function getUniversityById(req, res) {
              FROM universities u
              LEFT JOIN countries co ON u.country_id = co.id
              LEFT JOIN cities ci ON u.city_id = ci.id
-             WHERE u.id = ? AND u.is_deleted = 0`,
-            [id]
+             WHERE u.id = ? AND u.is_deleted = 0 AND (${scoped(req, "u").sql})`,
+            [id, ...scoped(req, "u").params]
         );
         const university = rows[0];
         
@@ -150,8 +155,8 @@ export async function createUniversity(req, res) {
         }
         
         const result = await rawDb.query(
-            'INSERT INTO universities (name, country_id, city_id, website, ranking, is_active, is_deleted, user_id) VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
-            [trimmedName, country_id, city_id || null, website || null, ranking || null, is_active, req.user.id]
+            'INSERT INTO universities (name, country_id, city_id, website, ranking, is_active, is_deleted, user_id, business_id) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)',
+            [trimmedName, country_id, city_id || null, website || null, ranking || null, is_active, req.user.id, req.user.businessId ?? null]
         );
         
         // Get insert ID properly
@@ -373,9 +378,9 @@ export async function getUniversitiesByCountry(req, res) {
             `SELECT u.id, u.name, u.website, u.ranking, ci.name as city_name
              FROM universities u
              LEFT JOIN cities ci ON u.city_id = ci.id
-             WHERE u.country_id = ? AND u.is_active = 1 AND u.is_deleted = 0
-             ORDER BY u.ranking ASC, u.name`,
-            [countryId]
+             WHERE u.country_id = ? AND u.is_active = 1 AND u.is_deleted = 0 AND (${scoped(req, "u").sql})
+             ORDER BY (u.business_id IS NULL), u.ranking ASC, u.name`,
+            [countryId, ...scoped(req, "u").params]
         );
         
         res.json({

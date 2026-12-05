@@ -33,7 +33,7 @@ export function hasActiveDocumentForType(documents, documentTypeId) {
 
 export function canAccessVaultEmail({ role, userEmail, userId, email, lead, counsellorId }) {
   const normalizedRole = String(role || "").toLowerCase();
-  if (normalizedRole === "admin" || normalizedRole === "processing_officer") return true;
+  if (["admin", "super_admin", "processing_officer"].includes(normalizedRole)) return true;
   if (normalizedRole === "student") {
     return normalizeEmail(userEmail) === normalizeEmail(email)
       && (!lead?.user_id || Number(lead.user_id) === Number(userId));

@@ -4,6 +4,7 @@ import db from "../../models/mysql/index.js";
 import { logActivity } from "../../services/activityLog.service.js";
 import { storeNotification } from "../../utils/notificationHelper.js";
 import sseManager from "../../utils/sseManager.js";
+import { businessScope, businessScopedWhere } from "../../utils/businessScope.js";
 
 const { Application, User, Lead } = db;
 
@@ -50,7 +51,7 @@ export async function setTotalFees(req, res) {
             final_fees,
         } = req.body;
 
-        const application = await Application.findByPk(application_id);
+        const application = await Application.findOne({ where: businessScopedWhere(req, application_id) });
         if (!application) {
             return res.status(404).json({ message: "Application not found" });
         }
@@ -81,14 +82,15 @@ export async function setTotalFees(req, res) {
             // Create new fee record
             await rawDb.query(
                 `INSERT INTO student_accounts 
-                 (application_id, student_id, debit, credit, 
+                 (application_id, student_id, debit, credit, business_id,
                   description, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
+                 VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())`,
                 [
                     application_id,
                     application.user_id,
                     totalFeesAmount,
                     scholarshipAmount,
+                    application.business_id ?? req.user.businessId ?? null,
                     `Total: ${total_fees}, Scholarship: ${scholarship || 0}`
                 ]
             );
@@ -123,9 +125,9 @@ export async function getOfferLetterStudents(req, res) {
 
         const applications = await rawDb.query(
             `SELECT * FROM applications 
-             WHERE is_deleted = 0 ${dateFilter}
+             WHERE is_deleted = 0 AND (${businessScope(req).sql}) ${dateFilter}
              ORDER BY created_at DESC`,
-            params
+            [...businessScope(req).params, ...params]
         );
 
         const studentsWithPayments = await Promise.all(
@@ -197,7 +199,7 @@ export async function addPayment(req, res) {
             });
         }
 
-        const application = await Application.findByPk(application_id);
+        const application = await Application.findOne({ where: businessScopedWhere(req, application_id) });
         if (!application) {
             return res.status(404).json({ message: "Application not found" });
         }
@@ -208,15 +210,15 @@ export async function addPayment(req, res) {
         // Insert payment into student_accounts
         const [result] = await rawDb.query(
             `INSERT INTO student_accounts 
-             (application_id, student_id, debit, description, 
-              invoice_no, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
+             (application_id, student_id, debit, description, invoice_no, business_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())`,
             [
                 application_id,
                 user_id || application.user_id,
                 finalAmount,
                 `Payment: ${payment_type || 'consultancy_fee'} | Mode: ${mode} | ${notes || ''}`,
-                reference_no || transaction_id || null
+                reference_no || transaction_id || null,
+                application.business_id ?? req.user.businessId ?? null
             ]
         );
 
@@ -321,9 +323,9 @@ export async function getAllPayments(req, res) {
             LEFT JOIN universities uni ON a.university_id = uni.id AND uni.is_active = 1
             LEFT JOIN config_values c ON a.course_id = c.id AND c.type = 'course'
             LEFT JOIN countries co ON a.country_id = co.id AND co.is_active = 1
-            WHERE sa.debit > 0
+            WHERE sa.debit > 0 AND (${businessScope(req, "sa").sql})
         `;
-        const params = [];
+        const params = [...businessScope(req, "sa").params];
 
         if (start && end) {
             sql += ` AND sa.created_at BETWEEN ? AND ?`;
@@ -373,8 +375,8 @@ export async function deletePayment(req, res) {
         const { id } = req.params;
 
         const [payment] = await rawDb.query(
-            'SELECT * FROM student_accounts WHERE id = ?',
-            [id]
+            `SELECT * FROM student_accounts WHERE id = ? AND (${businessScope(req).sql})`,
+            [id, ...businessScope(req).params]
         );
 
         if (!payment) {
@@ -382,7 +384,7 @@ export async function deletePayment(req, res) {
         }
 
         // Soft delete - update is_deleted if column exists, or just remove
-        await rawDb.query('DELETE FROM student_accounts WHERE id = ?', [id]);
+        await rawDb.query(`DELETE FROM student_accounts WHERE id = ? AND (${businessScope(req).sql})`, [id, ...businessScope(req).params]);
 
         const lead = await Lead.findOne({ where: { user_id: payment.student_id } });
         if (lead) {
@@ -414,9 +416,9 @@ export async function getPendingVerifications(req, res) {
             FROM student_accounts sa
             LEFT JOIN applications a ON sa.application_id = a.id AND a.is_deleted = 0
             LEFT JOIN users u ON sa.student_id = u.id AND u.is_deleted = 0
-            WHERE sa.debit > 0
+            WHERE sa.debit > 0 AND (${businessScope(req, "sa").sql})
         `;
-        const params = [];
+        const params = [...businessScope(req, "sa").params];
 
         if (start && end) {
             sql += ` AND sa.created_at BETWEEN ? AND ?`;
@@ -440,8 +442,8 @@ export async function verifyPayment(req, res) {
         const { action, rejection_reason } = req.body;
 
         const [payment] = await rawDb.query(
-            'SELECT * FROM student_accounts WHERE id = ?',
-            [id]
+            `SELECT * FROM student_accounts WHERE id = ? AND (${businessScope(req).sql})`,
+            [id, ...businessScope(req).params]
         );
 
         if (!payment) {
@@ -450,8 +452,8 @@ export async function verifyPayment(req, res) {
 
         // Get application info
         const [application] = await rawDb.query(
-            'SELECT * FROM applications WHERE id = ? AND is_deleted = 0',
-            [payment.application_id]
+            `SELECT * FROM applications WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+            [payment.application_id, ...businessScope(req).params]
         );
 
         const studentId = payment.student_id;
@@ -497,7 +499,7 @@ export async function verifyPayment(req, res) {
             });
         } else if (action === "reject") {
             // Remove the payment from student_accounts
-            await rawDb.query('DELETE FROM student_accounts WHERE id = ?', [id]);
+            await rawDb.query(`DELETE FROM student_accounts WHERE id = ? AND (${businessScope(req).sql})`, [id, ...businessScope(req).params]);
 
             const lead = await Lead.findOne({ where: { user_id: payment.student_id } });
             if (lead) {
@@ -545,8 +547,8 @@ export async function getPaymentProof(req, res) {
     try {
         const { id } = req.params;
         const [payment] = await rawDb.query(
-            'SELECT * FROM student_accounts WHERE id = ?',
-            [id]
+            `SELECT * FROM student_accounts WHERE id = ? AND (${businessScope(req).sql})`,
+            [id, ...businessScope(req).params]
         );
 
         if (!payment) {
@@ -575,9 +577,9 @@ export async function getStudentPayments(req, res) {
             FROM student_accounts sa
             LEFT JOIN applications a ON sa.application_id = a.id AND a.is_deleted = 0
             LEFT JOIN users ru ON sa.user_id = ru.id
-            WHERE sa.student_id = ? AND sa.application_id = ? AND sa.debit > 0
+            WHERE sa.student_id = ? AND sa.application_id = ? AND sa.debit > 0 AND (${businessScope(req, "sa").sql})
         `;
-        const params = [studentId, applicationId];
+        const params = [studentId, applicationId, ...businessScope(req, "sa").params];
 
         if (start && end) {
             sql += ` AND sa.created_at BETWEEN ? AND ?`;

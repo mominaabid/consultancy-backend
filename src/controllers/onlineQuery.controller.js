@@ -18,6 +18,7 @@ import rawDb from "../config/db.js";
 import { logActivity } from "../services/activityLog.service.js";
 import sseManager from "../utils/sseManager.js";
 import { storeNotification } from "../utils/notificationHelper.js";
+import { businessScope, businessScopedWhere } from "../utils/businessScope.js";
 import {
   sendNewOnlineQueryEmail,
   sendLeadConfirmationEmail,
@@ -146,12 +147,12 @@ function validateQueryPayload(body) {
 
 // Kya is email/phone se pehle se koi lead mojood hai?
 // Phone ko normalize karke compare karte hain taake formatting ka farq na pade.
-async function findMatchingLead(email, phone) {
+async function findMatchingLead(email, phone, businessId = null) {
   const trimmedEmail = String(email || "").trim().toLowerCase();
   const phoneDigits = normalizePhone(phone);
 
   if (trimmedEmail) {
-    const byEmail = await Lead.findOne({ where: { email: trimmedEmail } });
+    const byEmail = await Lead.findOne({ where: { email: trimmedEmail, ...(businessId == null ? {} : { business_id: businessId }) } });
     if (byEmail) return { lead: byEmail, field: "email" };
   }
 
@@ -160,14 +161,15 @@ async function findMatchingLead(email, phone) {
       const [rows] = await rawDb.query(
         `SELECT * FROM leads
           WHERE is_deleted = 0
+            AND (? IS NULL OR business_id = ?)
             AND REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', '')
                 = ?
           LIMIT 1`,
-        [phoneDigits]
+        [businessId, businessId, phoneDigits]
       );
       if (rows?.[0]) return { lead: rows[0], field: "phone" };
     } catch {
-      const byPhone = await Lead.findOne({ where: { phone: String(phone).trim() } });
+      const byPhone = await Lead.findOne({ where: { phone: String(phone).trim(), ...(businessId == null ? {} : { business_id: businessId }) } });
       if (byPhone) return { lead: byPhone, field: "phone" };
     }
   }
@@ -230,9 +232,10 @@ export async function createOnlineQuery(req, res) {
       const [[existing]] = await rawDb.query(
         `SELECT id, name FROM online_queries
           WHERE is_deleted = 0 AND source = 'Chatbot' AND email = ? AND phone = ?
+            AND business_id = ?
             AND message <=> ? AND created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR)
           ORDER BY id DESC LIMIT 1`,
-        [clean.email, clean.phone, requestMessage]
+        [clean.email, clean.phone, Number(process.env.DEFAULT_BUSINESS_ID || 1), requestMessage]
       );
       if (existing) {
         return res.status(200).json({
@@ -249,8 +252,9 @@ export async function createOnlineQuery(req, res) {
       const [[{ recent } = { recent: 0 }]] = await rawDb.query(
         `SELECT COUNT(*) AS recent FROM online_queries
           WHERE is_deleted = 0 AND email = ? AND ip_address = ?
+            AND business_id = ?
             AND created_at > DATE_SUB(NOW(), INTERVAL 24 HOUR)`,
-        [clean.email, ip]
+        [clean.email, ip, Number(process.env.DEFAULT_BUSINESS_ID || 1)]
       );
       if (recent >= 3) {
         return res.status(429).json({
@@ -291,6 +295,7 @@ export async function createOnlineQuery(req, res) {
       // Honeypot bhara hua hai → chupke se spam mark kar do, visitor ko normal
       // success dikhao taake bot ko pata na chale.
       status: website ? "spam" : "new",
+      business_id: Number(process.env.DEFAULT_BUSINESS_ID || 1),
     };
 
     let query;
@@ -312,7 +317,7 @@ export async function createOnlineQuery(req, res) {
     }
 
     // Pehle se lead mojood hai? Visitor ko block nahi karte — bas bata dete hain.
-    const match = await findMatchingLead(clean.email, clean.phone);
+    const match = await findMatchingLead(clean.email, clean.phone, Number(process.env.DEFAULT_BUSINESS_ID || 1));
 
     // Spam ko aage notify nahi karte.
     if (data.status !== "spam") {
@@ -349,7 +354,7 @@ export async function createOnlineQuery(req, res) {
 // Saare admins ko SSE + stored notification + email. Kabhi throw nahi karta.
 async function notifyAdminsOfNewQuery(query) {
   const admins = await User.findAll({
-    where: { role: "admin", is_active: true },
+    where: { role: "admin", is_active: true, business_id: query.business_id },
     attributes: ["id", "name", "email"],
   });
 
@@ -398,8 +403,8 @@ export async function getAllOnlineQueries(req, res) {
     } = req.query;
     const offset = (parseInt(page) - 1) * parseInt(limit);
 
-    let where = ` WHERE q.is_deleted = 0`;
-    const params = [];
+    let where = ` WHERE q.is_deleted = 0 AND ${businessScope(req, "q").sql}`;
+    const params = [...businessScope(req, "q").params];
 
     if (search) {
       where += ` AND (q.name LIKE ? OR q.email LIKE ? OR q.phone LIKE ?)`;
@@ -431,7 +436,7 @@ export async function getAllOnlineQueries(req, res) {
         cu.name AS converted_by_name,
         (
           SELECT l.id FROM leads l
-           WHERE l.is_deleted = 0
+           WHERE l.is_deleted = 0 AND l.business_id = q.business_id
              AND (
                l.email = q.email
                OR REPLACE(REPLACE(REPLACE(REPLACE(l.phone,' ',''),'-',''),'+',''),'(','')
@@ -493,8 +498,8 @@ export async function getOnlineQueryStats(req, res) {
         SUM(status = 'spam')                                       AS spam,
         SUM(DATE(created_at) = CURDATE())                          AS today
       FROM online_queries
-      WHERE is_deleted = 0
-    `);
+      WHERE is_deleted = 0 AND ${businessScope(req).sql}
+    `, businessScope(req).params);
 
     const r = rows[0] || {};
     const total = Number(r.total || 0);
@@ -535,9 +540,9 @@ export async function getOnlineQueryById(req, res) {
          FROM online_queries q
          LEFT JOIN users ru ON q.reviewed_by  = ru.id
          LEFT JOIN users cu ON q.converted_by = cu.id
-        WHERE q.id = ? AND q.is_deleted = 0
+        WHERE q.id = ? AND q.is_deleted = 0 AND (${businessScope(req, "q").sql})
         LIMIT 1`,
-      [req.params.id]
+      [req.params.id, ...businessScope(req, "q").params]
     );
 
     const query = rows?.[0];
@@ -547,7 +552,7 @@ export async function getOnlineQueryById(req, res) {
         .json({ success: false, message: "Online query not found." });
     }
 
-    const match = await findMatchingLead(query.email, query.phone);
+    const match = await findMatchingLead(query.email, query.phone, query.business_id);
 
     return res.json({
       success: true,
@@ -587,7 +592,7 @@ export async function updateOnlineQueryStatus(req, res) {
       });
     }
 
-    const query = await OnlineQuery.findByPk(req.params.id);
+    const query = await OnlineQuery.findOne({ where: businessScopedWhere(req, req.params.id) });
     if (!query) {
       return res
         .status(404)
@@ -606,8 +611,8 @@ export async function updateOnlineQueryStatus(req, res) {
     await rawDb.query(
       `UPDATE online_queries
           SET status = ?, reviewed_by = ?, reviewed_at = NOW()
-        WHERE id = ?`,
-      [status, req.user.id, query.id]
+        WHERE id = ? AND business_id = ?`,
+      [status, req.user.id, query.id, query.business_id]
     );
 
     return res.json({
@@ -630,16 +635,17 @@ export async function addOnlineQueryNote(req, res) {
   try {
     const { note } = req.body || {};
 
-    const query = await OnlineQuery.findByPk(req.params.id);
+    const query = await OnlineQuery.findOne({ where: businessScopedWhere(req, req.params.id) });
     if (!query) {
       return res
         .status(404)
         .json({ success: false, message: "Online query not found." });
     }
 
-    await rawDb.query(`UPDATE online_queries SET admin_note = ? WHERE id = ?`, [
+    await rawDb.query(`UPDATE online_queries SET admin_note = ? WHERE id = ? AND business_id = ?`, [
       note ? String(note).trim() : null,
       query.id,
+      query.business_id,
     ]);
 
     return res.json({ success: true, message: "Note saved." });
@@ -668,7 +674,7 @@ export async function addOnlineQueryNote(req, res) {
 export async function convertQueryToLead(req, res) {
   let conn;
   try {
-    const query = await OnlineQuery.findByPk(req.params.id);
+    const query = await OnlineQuery.findOne({ where: businessScopedWhere(req, req.params.id) });
     if (!query) {
       return res
         .status(404)
@@ -688,7 +694,7 @@ export async function convertQueryToLead(req, res) {
 
     // ── Option: nayi lead banane ke bajaye maujooda lead se link kar do ──
     if (body.link_to_lead_id) {
-      const existing = await Lead.findByPk(Number(body.link_to_lead_id));
+      const existing = await Lead.findOne({ where: businessScopedWhere(req, Number(body.link_to_lead_id)) });
       if (!existing) {
         return res
           .status(404)
@@ -698,8 +704,8 @@ export async function convertQueryToLead(req, res) {
       await rawDb.query(
         `UPDATE online_queries
             SET status = 'converted', converted_lead_id = ?, converted_by = ?, converted_at = NOW()
-          WHERE id = ?`,
-        [existing.id, req.user.id, query.id]
+          WHERE id = ? AND business_id = ?`,
+        [existing.id, req.user.id, query.id, query.business_id]
       );
 
       // ── Lead ke KHAALI khane query se bhar do ──
@@ -802,7 +808,7 @@ export async function convertQueryToLead(req, res) {
 
     // ── Duplicate check ──
     if (!body.force) {
-      const match = await findMatchingLead(clean.email, clean.phone);
+      const match = await findMatchingLead(clean.email, clean.phone, query.business_id);
       if (match) {
         return res.status(409).json({
           success: false,
@@ -856,6 +862,7 @@ export async function convertQueryToLead(req, res) {
       phone: clean.phone,
       source_id: sourceId,
       online_query_id: query.id,
+      business_id: query.business_id,
       status: "new",
       counsellor_id: null, // convert par assign nahi hota — admin baad me karega
     };
@@ -897,8 +904,8 @@ export async function convertQueryToLead(req, res) {
     await conn.query(
       `UPDATE online_queries
           SET status = 'converted', converted_lead_id = ?, converted_by = ?, converted_at = NOW()
-        WHERE id = ?`,
-      [leadId, req.user.id, query.id]
+        WHERE id = ? AND business_id = ?`,
+      [leadId, req.user.id, query.id, query.business_id]
     );
 
     await conn.commit();
@@ -960,15 +967,16 @@ export async function convertQueryToLead(req, res) {
 // ─────────────────────────────────────────────────────────────────────────────
 export async function deleteOnlineQuery(req, res) {
   try {
-    const query = await OnlineQuery.findByPk(req.params.id);
+    const query = await OnlineQuery.findOne({ where: businessScopedWhere(req, req.params.id) });
     if (!query) {
       return res
         .status(404)
         .json({ success: false, message: "Online query not found." });
     }
 
-    await rawDb.query(`UPDATE online_queries SET is_deleted = 1 WHERE id = ?`, [
+    await rawDb.query(`UPDATE online_queries SET is_deleted = 1 WHERE id = ? AND business_id = ?`, [
       query.id,
+      query.business_id,
     ]);
 
     return res.json({ success: true, message: "Online query deleted." });

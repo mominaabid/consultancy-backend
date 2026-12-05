@@ -1,11 +1,28 @@
 // src/controllers/config.controller.js
 import rawDb from "../config/db.js";
 
+// Tenant-wide reference values (business_id NULL) remain available to every
+// company. A business can add/maintain its own values without affecting peers.
+const configScope = (req, alias = "") => {
+    if (req.user?.businessId == null) {
+        return { sql: "1 = 1", params: [] };
+    }
+    const prefix = alias ? `${alias}.` : "";
+    return { sql: `(${prefix}business_id = ? OR ${prefix}business_id IS NULL)`, params: [Number(req.user.businessId)] };
+};
+
+const canManageConfig = (req, businessId) =>
+    req.user?.role === "super_admin" ||
+    (req.user?.role === "admin" && businessId != null && req.user?.businessId != null && Number(businessId) === Number(req.user.businessId));
+
 // ✅ Get all configs (exclude soft deleted)
 export async function getAllConfigs(req, res) {
     try {
+        const scope = configScope(req, "cv");
         const [configs] = await rawDb.query(
-            'SELECT id, name, type, is_active, is_deleted, sort_order FROM config_values WHERE is_deleted = 0 ORDER BY type, sort_order, name'
+            `SELECT cv.id, cv.name, cv.type, cv.is_active, cv.is_deleted, cv.sort_order, cv.business_id
+             FROM config_values cv WHERE cv.is_deleted = 0 AND ${scope.sql}
+             ORDER BY cv.type, (cv.business_id IS NULL), cv.sort_order, cv.name`, scope.params
         );
         
         // Group by type
@@ -35,10 +52,20 @@ export async function getAllConfigs(req, res) {
 export async function getConfigByType(req, res) {
     try {
         const { type } = req.params;
-        
+        // Document checklists are business-owned. Do not merge shared or other
+        // businesses' document types into student/staff upload selectors.
+        const documentBusinessId = Number(req.user?.businessId ?? req.query.businessId);
+        if (type === "document_type" && (!Number.isInteger(documentBusinessId) || documentBusinessId < 1)) {
+            return res.json({ success: true, data: [] });
+        }
+        const scope = type === "document_type"
+            ? { sql: "cv.business_id = ?", params: [documentBusinessId] }
+            : configScope(req, "cv");
         const [configs] = await rawDb.query(
-            'SELECT id, name, type, is_active, is_deleted, sort_order FROM config_values WHERE type = ? AND is_deleted = 0 ORDER BY sort_order, name',
-            [type]
+            `SELECT cv.id, cv.name, cv.type, cv.is_active, cv.is_deleted, cv.sort_order, cv.business_id
+             FROM config_values cv WHERE cv.type = ? AND cv.is_deleted = 0 AND ${scope.sql}
+             ORDER BY (cv.business_id IS NULL), cv.sort_order, cv.name`,
+            [type, ...scope.params]
         );
         
         
@@ -78,11 +105,15 @@ export async function createConfig(req, res) {
         
         const trimmedName = name.trim();
         const trimmedType = type.trim();
+        if (!canManageConfig(req, req.user?.businessId ?? null)) {
+            return res.status(403).json({ success: false, message: "Only an administrator can manage configuration values." });
+        }
+        const businessId = req.user?.businessId ?? null;
         
         // Check if config already exists with same name and type (excluding soft deleted)
         const [existingRows] = await rawDb.query(
-            'SELECT id FROM config_values WHERE name = ? AND type = ? AND is_deleted = 0',
-            [trimmedName, trimmedType]
+            'SELECT id FROM config_values WHERE name = ? AND type = ? AND is_deleted = 0 AND business_id <=> ?',
+            [trimmedName, trimmedType, businessId]
         );
         
         if (existingRows && existingRows.length > 0) {
@@ -93,8 +124,8 @@ export async function createConfig(req, res) {
         }
         
         const result = await rawDb.query(
-            'INSERT INTO config_values (name, type, is_active, is_deleted, sort_order, user_id) VALUES (?, ?, ?, 0, ?, ?)',
-            [trimmedName, trimmedType, is_active, sort_order, req.user.id]
+            'INSERT INTO config_values (name, type, is_active, is_deleted, sort_order, user_id, business_id) VALUES (?, ?, ?, 0, ?, ?, ?)',
+            [trimmedName, trimmedType, is_active, sort_order, req.user.id, businessId]
         );
         
         // Get insert ID properly
@@ -166,7 +197,7 @@ export async function updateConfig(req, res) {
         
         // Check if config exists and not deleted
         const [existingRows] = await rawDb.query(
-            'SELECT id FROM config_values WHERE id = ? AND is_deleted = 0',
+            'SELECT id, business_id FROM config_values WHERE id = ? AND is_deleted = 0',
             [id]
         );
         
@@ -176,11 +207,14 @@ export async function updateConfig(req, res) {
                 message: "Config not found"
             });
         }
+        if (!canManageConfig(req, existingRows[0].business_id)) {
+            return res.status(403).json({ success: false, message: "You cannot edit shared or another business's configuration." });
+        }
         
         // Check if another config has the same name and type
         const [duplicateRows] = await rawDb.query(
-            'SELECT id FROM config_values WHERE name = ? AND type = ? AND id != ? AND is_deleted = 0',
-            [trimmedName, trimmedType, id]
+            'SELECT id FROM config_values WHERE name = ? AND type = ? AND id != ? AND is_deleted = 0 AND business_id <=> ?',
+            [trimmedName, trimmedType, id, existingRows[0].business_id]
         );
         
         if (duplicateRows && duplicateRows.length > 0) {
@@ -191,8 +225,8 @@ export async function updateConfig(req, res) {
         }
         
         await rawDb.query(
-            'UPDATE config_values SET name = ?, type = ?, is_active = ?, sort_order = ? WHERE id = ?',
-            [trimmedName, trimmedType, is_active, sort_order, id]
+            'UPDATE config_values SET name = ?, type = ?, is_active = ?, sort_order = ? WHERE id = ? AND business_id <=> ?',
+            [trimmedName, trimmedType, is_active, sort_order, id, existingRows[0].business_id]
         );
         
         const [updatedRows] = await rawDb.query(
@@ -223,7 +257,7 @@ export async function deleteConfig(req, res) {
         
         // Check if config exists and not already deleted
         const [existingRows] = await rawDb.query(
-            'SELECT id, is_deleted FROM config_values WHERE id = ? AND is_deleted = 0',
+            'SELECT id, is_deleted, business_id FROM config_values WHERE id = ? AND is_deleted = 0',
             [id]
         );
         
@@ -233,11 +267,14 @@ export async function deleteConfig(req, res) {
                 message: "Config not found or already deleted"
             });
         }
+        if (!canManageConfig(req, existingRows[0].business_id)) {
+            return res.status(403).json({ success: false, message: "You cannot delete shared or another business's configuration." });
+        }
         
         // ✅ SOFT DELETE - Set is_deleted = 1 and is_active = 0
         await rawDb.query(
-            'UPDATE config_values SET is_deleted = 1, is_active = 0 WHERE id = ?',
-            [id]
+            'UPDATE config_values SET is_deleted = 1, is_active = 0 WHERE id = ? AND business_id <=> ?',
+            [id, existingRows[0].business_id]
         );
         
         res.json({
@@ -262,7 +299,7 @@ export async function restoreConfig(req, res) {
         
         
         const [existingRows] = await rawDb.query(
-            'SELECT id FROM config_values WHERE id = ? AND is_deleted = 1',
+            'SELECT id, business_id FROM config_values WHERE id = ? AND is_deleted = 1',
             [id]
         );
         
@@ -272,11 +309,14 @@ export async function restoreConfig(req, res) {
                 message: "Deleted config not found"
             });
         }
+        if (!canManageConfig(req, existingRows[0].business_id)) {
+            return res.status(403).json({ success: false, message: "You cannot restore shared or another business's configuration." });
+        }
         
         // ✅ RESTORE - Set is_deleted = 0 and is_active = 1
         await rawDb.query(
-            'UPDATE config_values SET is_deleted = 0, is_active = 1 WHERE id = ?',
-            [id]
+            'UPDATE config_values SET is_deleted = 0, is_active = 1 WHERE id = ? AND business_id <=> ?',
+            [id, existingRows[0].business_id]
         );
         
         res.json({

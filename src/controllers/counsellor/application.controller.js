@@ -35,8 +35,10 @@ import {
 } from "../../constants/applicationStatus.js";
 import { sendApplicationAssignmentEmail } from "../../services/processingOfficerEmail.service.js";
 import { findOrCreateStudentAccount } from "../../services/studentAccount.service.js";
+import { businessScope, businessScopedWhere } from "../../utils/businessScope.js";
 
 const { Application, Lead, User, Document, AccountTransaction } = db;
+const findApplicationForUser = (req, id) => Application.findOne({ where: businessScopedWhere(req, id) });
 import { storeNotification } from "../../utils/notificationHelper.js";
 
 // ---------- Helper functions ----------
@@ -87,19 +89,19 @@ async function getConfigNameById(id, type) {
 
 // Resolves a free-typed name to a config_values row for the given type,
 // creating one on the fly if it doesn't exist yet (e.g. a new course name).
-async function resolveOrCreateConfigValue(name, type, userId) {
+async function resolveOrCreateConfigValue(name, type, userId, businessId = null) {
   const trimmed = String(name || "").trim();
   if (!trimmed) return null;
 
   const [existing] = await rawDb.query(
-    "SELECT id FROM config_values WHERE type = ? AND LOWER(name) = LOWER(?) AND is_deleted = 0 LIMIT 1",
-    [type, trimmed]
+    "SELECT id FROM config_values WHERE type = ? AND LOWER(name) = LOWER(?) AND is_deleted = 0 AND (business_id = ? OR business_id IS NULL) ORDER BY (business_id IS NULL) LIMIT 1",
+    [type, trimmed, businessId]
   );
   if (existing?.[0]?.id) return existing[0].id;
 
   const [result] = await rawDb.query(
-    "INSERT INTO config_values (name, type, is_active, is_deleted, sort_order, user_id) VALUES (?, ?, 1, 0, 0, ?)",
-    [trimmed, type, userId || null]
+    "INSERT INTO config_values (name, type, is_active, is_deleted, sort_order, user_id, business_id) VALUES (?, ?, 1, 0, 0, ?, ?)",
+    [trimmed, type, userId || null, businessId]
   );
   return result?.insertId || null;
 }
@@ -137,8 +139,9 @@ async function notifyLeadCounsellorOfApplicationEvent(applicationId, actor, { ty
 // they're themselves an admin, so an admin's own action doesn't notify them.
 async function notifyAllAdmins(actor, { type, message, applicationId }) {
   try {
+    const [[application]] = await rawDb.query("SELECT business_id FROM applications WHERE id = ? LIMIT 1", [applicationId]);
     const admins = await User.findAll({
-      where: { role: "admin", is_active: true },
+      where: { role: "admin", is_active: true, business_id: application?.business_id ?? null },
       attributes: ["id"],
     });
     for (const admin of admins) {
@@ -210,7 +213,7 @@ const universityRow = await db.University.findByPk(application.university_id, {
 // ✅ getStudentsWithApplications - Using correct table names from your DB
 export const getStudentsWithApplications = async (req, res) => {
   try {
-    const isAdmin = req.user.role === "admin";
+    const isAdmin = ["admin", "super_admin"].includes(req.user.role);
     let counsellorId = null;
 
     if (!isAdmin) {
@@ -232,6 +235,7 @@ export const getStudentsWithApplications = async (req, res) => {
     }
 
 
+    const business = businessScope(req, "l");
     const baseQuery = `
       SELECT
         l.id,
@@ -297,23 +301,30 @@ export const getStudentsWithApplications = async (req, res) => {
           ), JSON_ARRAY()
         ) as applications
       FROM leads l
-      LEFT JOIN applications a ON l.id = a.lead_id AND a.is_deleted = 0
+      LEFT JOIN applications a ON l.id = a.lead_id AND a.is_deleted = 0 AND (${business.sql.replaceAll("l.business_id", "a.business_id")})
       LEFT JOIN universities u ON a.university_id = u.id
       LEFT JOIN countries c ON a.country_id = c.id
       LEFT JOIN config_values cv ON a.course_id = cv.id
-      WHERE l.is_deleted = 0 
+      WHERE l.is_deleted = 0 AND ${business.sql}
         AND l.user_id IS NOT NULL
         AND EXISTS (
           SELECT 1 FROM applications a2 
           WHERE a2.lead_id = l.id 
-          AND a2.is_deleted = 0
+          AND a2.is_deleted = 0 AND (${business.sql.replaceAll("l.business_id", "a2.business_id")})
         )
         ${isAdmin ? '' : 'AND l.counsellor_id = ?'}
       GROUP BY l.id
       ORDER BY l.created_at DESC
     `;
 
-    const queryParams = isAdmin ? [] : [counsellorId];
+    // The business predicate appears in the application join, lead filter,
+    // and application existence check. Bind its values at each occurrence.
+    const queryParams = [
+      ...business.params,
+      ...business.params,
+      ...business.params,
+      ...(isAdmin ? [] : [counsellorId]),
+    ];
     const [results] = await rawDb.query(baseQuery, queryParams);
 
 
@@ -382,7 +393,8 @@ export const getStudentsWithApplications = async (req, res) => {
 // ✅ getOfficerApplications - applications assigned to the logged-in processing officer
 export const getOfficerApplications = async (req, res) => {
   try {
-    const isAdmin = req.user.role === "admin";
+    const isAdmin = ["admin", "super_admin"].includes(req.user.role);
+    const business = businessScope(req, "a");
     let officerId = null;
 
     if (!isAdmin) {
@@ -406,6 +418,7 @@ export const getOfficerApplications = async (req, res) => {
         LEFT JOIN leads assigned_app_lead ON assigned_app_lead.id = assigned_app.lead_id AND assigned_app_lead.is_deleted = 0
         LEFT JOIN users assigned_app_user ON assigned_app_user.id = assigned_app.user_id AND assigned_app_user.is_deleted = 0
         WHERE assigned_app.is_deleted = 0 AND assigned_app.processing_officer_id = ?
+          AND (${business.sql.replaceAll("a.business_id", "assigned_app.business_id")})
 
         UNION
 
@@ -416,6 +429,7 @@ export const getOfficerApplications = async (req, res) => {
         FROM leads assigned_lead
         LEFT JOIN users assigned_user ON assigned_user.id = assigned_lead.user_id AND assigned_user.is_deleted = 0
         WHERE assigned_lead.is_deleted = 0 AND assigned_lead.assigned_processing_officer_id = ?
+          AND (${business.sql.replaceAll("a.business_id", "assigned_lead.business_id")})
       )
       SELECT
         a.id, a.lead_id, a.user_id, a.status, a.deadline, a.consultancy_fee,
@@ -433,7 +447,7 @@ export const getOfficerApplications = async (req, res) => {
       LEFT JOIN universities u ON a.university_id = u.id
       LEFT JOIN config_values cv ON a.course_id = cv.id
       LEFT JOIN countries c ON a.country_id = c.id
-      WHERE a.is_deleted = 0
+      WHERE a.is_deleted = 0 AND (${business.sql})
         ${isAdmin ? "" : `AND EXISTS (
           SELECT 1
           FROM officer_students assigned_student
@@ -447,7 +461,13 @@ export const getOfficerApplications = async (req, res) => {
         )`}
       ORDER BY a.created_at DESC
     `;
-    const queryParams = isAdmin ? [null, null] : [officerId, officerId];
+    const queryParams = [
+      ...(isAdmin ? [null] : [officerId]),
+      ...business.params,
+      ...(isAdmin ? [null] : [officerId]),
+      ...business.params,
+      ...business.params,
+    ];
     const [applications] = await rawDb.query(baseQuery, queryParams);
 
     res.json({ success: true, applications: applications || [], count: applications?.length || 0 });
@@ -549,7 +569,7 @@ export const getStudentApplications = async (req, res) => {
     const { studentId } = req.params;
 
     const applications = await Application.findAll({
-      where: { lead_id: studentId },
+      where: { ...businessScopedWhere(req, undefined), lead_id: studentId },
       order: [["created_at", "DESC"]],
     });
 
@@ -617,7 +637,7 @@ export const createApplication = async (req, res) => {
         });
       }
 
-      const { student } = await findOrCreateStudentAccount({ name: new_student.name, email: new_student.email });
+      const { student } = await findOrCreateStudentAccount({ name: new_student.name, email: new_student.email, businessId: req.user.businessId, phone: new_student.phone, cnic: new_student.cnic });
 
       const created = await Lead.create({
         name: new_student.name,
@@ -629,6 +649,7 @@ export const createApplication = async (req, res) => {
         user_id: student.id,
         has_entered_counseling: 1,
         is_deleted: 0,
+        business_id: req.user.role === "admin" && req.user.businessId != null ? req.user.businessId : req.user.businessId ?? null,
       });
 
       lead = await Lead.findOne({ where: { id: created.id }, attributes: leadAttributes });
@@ -657,6 +678,8 @@ export const createApplication = async (req, res) => {
         await sendPasswordSetupEmail({
           name: new_student.name,
           email: new_student.email,
+          username: student.username,
+          companyCode: req.tenant.code,
           setupLink,
         });
       } catch (setupErr) {
@@ -664,7 +687,7 @@ export const createApplication = async (req, res) => {
       }
     } else {
       lead = await Lead.findOne({
-        where: { id: user_id, is_deleted: false },
+        where: { ...businessScopedWhere(req, user_id), is_deleted: false },
         attributes: leadAttributes,
       });
     }
@@ -726,7 +749,8 @@ export const createApplication = async (req, res) => {
       resolvedCourseId = await resolveOrCreateConfigValue(
         req.body.course_name,
         "course",
-        requesterId
+        requesterId,
+        req.user.businessId ?? null
       );
     }
     if (!resolvedCourseId) {
@@ -747,7 +771,7 @@ export const createApplication = async (req, res) => {
         });
       }
 
-      const { student } = await findOrCreateStudentAccount({ name: lead.name, email: lead.email });
+      const { student } = await findOrCreateStudentAccount({ name: lead.name, email: lead.email, businessId: lead.business_id ?? req.user.businessId, phone: lead.phone, cnic: lead.cnic });
 
       await Lead.update({ user_id: student.id }, { where: { id: lead.id } });
       lead.user_id = student.id;
@@ -762,6 +786,8 @@ export const createApplication = async (req, res) => {
           await sendPasswordSetupEmail({
             name: student.name || lead.name,
             email: student.email,
+            username: student.username,
+            companyCode: req.tenant.code,
             setupLink: `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${setupToken}`,
           });
         } catch (emailError) {
@@ -774,6 +800,7 @@ export const createApplication = async (req, res) => {
 
     const application = await Application.create({
       lead_id: lead.id,
+      business_id: lead.business_id ?? req.user.businessId ?? null,
       user_id: lead.user_id,
       country_id: parseInt(req.body.country_id),
       city_id: parseInt(req.body.city_id),
@@ -1023,8 +1050,8 @@ export const updateApplication = async (req, res) => {
 
     // Check if application exists
     const [appRows] = await rawDb.query(
-      'SELECT * FROM applications WHERE id = ? AND is_deleted = 0',
-      [id]
+      `SELECT * FROM applications WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql})`,
+      [id, ...businessScope(req).params]
     );
 
     if (!appRows || appRows.length === 0) {
@@ -1076,7 +1103,8 @@ export const updateApplication = async (req, res) => {
       course_id = await resolveOrCreateConfigValue(
         course_name,
         "course",
-        req.user?.id
+        req.user?.id,
+        req.user?.businessId ?? null
       );
     }
 
@@ -1247,7 +1275,7 @@ export const assignApplicationOfficer = async (req, res) => {
       ? Number(req.body.processing_officer_id)
       : null;
 
-    const application = await Application.findByPk(id);
+    const application = await findApplicationForUser(req, id);
     if (!application) {
       return res.status(404).json({ success: false, message: "Application not found" });
     }
@@ -1354,8 +1382,8 @@ export const submitApplication = async (req, res) => {
     }
 
     const [appRows] = await rawDb.query(
-      "SELECT * FROM applications WHERE id = ? AND is_deleted = 0 LIMIT 1",
-      [id],
+      `SELECT * FROM applications WHERE id = ? AND is_deleted = 0 AND (${businessScope(req).sql}) LIMIT 1`,
+      [id, ...businessScope(req).params],
     );
     const application = appRows?.[0];
     if (!application) {
@@ -1386,7 +1414,7 @@ export const submitApplication = async (req, res) => {
       if (!leadRows?.length) {
         return res.status(403).json({ success: false, message: "This application does not belong to a lead assigned to you." });
       }
-    } else if (req.user.role !== "admin") {
+    } else if (!["admin", "super_admin"].includes(req.user.role)) {
       return res.status(403).json({ success: false, message: "You are not allowed to submit this application." });
     }
 
@@ -1411,7 +1439,7 @@ export const submitApplication = async (req, res) => {
       [savedNotes, id],
     );
 
-    const updatedApplication = await Application.findByPk(id);
+    const updatedApplication = await findApplicationForUser(req, id);
     await sendStatusUpdateEmail(updatedApplication, "application submitted", application.status);
 
     const student = await User.findByPk(application.user_id, {
@@ -1484,12 +1512,12 @@ export const addApplicationNote = async (req, res) => {
       }
     }
 
-    const application = await Application.findByPk(id);
+    const application = await findApplicationForUser(req, id);
     if (!application) {
       return res.status(404).json({ success: false, message: "Application not found" });
     }
 
-    if (req.user.role !== "admin") {
+    if (!["admin", "super_admin"].includes(req.user.role)) {
       if (req.user.role === "processing_officer") {
         const [officerRows] = await rawDb.query(
           "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
@@ -1531,14 +1559,14 @@ export const addApplicationNote = async (req, res) => {
       const title = String(activity.title || "").trim();
       const date = String(activity.date || "");
       const [leadRows] = await rawDb.query(
-        "SELECT id FROM leads WHERE user_id = ? AND is_deleted = 0 ORDER BY id DESC LIMIT 1",
+        "SELECT id, business_id FROM leads WHERE user_id = ? AND is_deleted = 0 ORDER BY id DESC LIMIT 1",
         [application.user_id],
       );
       const leadId = leadRows?.[0]?.id || null;
       await rawDb.query(
-        `INSERT INTO calendar_activities (title, description, activity_date, lead_id, created_by, created_by_name)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [title, "", date, leadId, req.user.id, req.user.name || "Staff"],
+        `INSERT INTO calendar_activities (title, description, activity_date, lead_id, business_id, created_by, created_by_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [title, "", date, leadId, leadRows?.[0]?.business_id ?? application.business_id ?? req.user.businessId, req.user.id, req.user.name || "Staff"],
       );
       await logApplicationActivity({
         applicationId: application.id,
@@ -1624,7 +1652,7 @@ export const deleteApplication = async (req, res) => {
   try {
     const { id } = req.params;
     const isAdmin = req.user?.role === "admin";
-    const application = await Application.findByPk(id);
+    const application = await findApplicationForUser(req, id);
     if (!application)
       return res.status(404).json({ message: "Application not found" });
  const universityRow = await db.University.findByPk(application.university_id, {
@@ -1722,7 +1750,7 @@ export const updateApplicationStatusAsCounsellor = async (req, res) => {
       });
     }
 
-    const application = await Application.findByPk(applicationId);
+    const application = await findApplicationForUser(req, applicationId);
 
     if (!application) {
       return res.status(404).json({
@@ -1738,7 +1766,7 @@ export const updateApplicationStatusAsCounsellor = async (req, res) => {
       });
     }
 
-    if (req.user.role !== "admin") {
+    if (!["admin", "super_admin"].includes(req.user.role)) {
       if (req.user.role === "counsellor") {
         return res.status(403).json({
           success: false,
@@ -1785,7 +1813,7 @@ export const updateApplicationStatusAsCounsellor = async (req, res) => {
     }
 
     await Application.update(updateData, { where: { id: applicationId } });
-    const updatedApplication = await Application.findByPk(applicationId);
+    const updatedApplication = await findApplicationForUser(req, applicationId);
 
     if (status !== oldStatus) {
       await sendStatusUpdateEmail(updatedApplication, status, oldStatus);
@@ -1899,6 +1927,7 @@ export const getApplicationStats = async (req, res) => {
         [db.sequelize.fn("COUNT", db.sequelize.col("status")), "count"],
       ],
       group: ["status"],
+      where: businessScopedWhere(req, undefined),
     });
 
     const result = {

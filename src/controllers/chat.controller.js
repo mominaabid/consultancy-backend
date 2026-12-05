@@ -3,6 +3,7 @@ import sseManager from "../utils/sseManager.js";
 import { storeNotification } from "../utils/notificationHelper.js";
 import rawDb from "../config/db.js";
 import chatSocketManager from "../services/socket.service.js";
+import { businessScope } from "../utils/businessScope.js";
 
 async function getCounsellorId(userId) {
   const [rows] = await rawDb.query(
@@ -18,6 +19,33 @@ async function getUserIdFromCounsellorId(counsellorId) {
     [counsellorId],
   );
   return rows[0]?.user_id ?? null;
+}
+
+// A student's lead can predate account creation or be a duplicate lead whose
+// user_id was never linked. Resolve the assignment by the authenticated account
+// first, then by its email within the same business, and prefer the latest
+// assigned lead (an unassigned duplicate should not hide an existing assignment).
+async function getStudentCounsellorAssignments(userId) {
+  const [rows] = await rawDb.query(
+    `SELECT DISTINCT student.id AS student_id, c.id AS counsellor_id,
+            counsellor.name AS counsellor_name, student.name AS student_name,
+            student.created_at AS student_created_at
+       FROM users student
+       JOIN leads l ON (l.user_id = student.id OR LOWER(TRIM(l.email)) = LOWER(TRIM(student.email)))
+       JOIN counsellors c ON c.id = l.counsellor_id AND (c.is_deleted = 0 OR c.is_deleted IS NULL)
+       JOIN users counsellor ON counsellor.id = c.user_id AND counsellor.is_deleted = 0
+      WHERE student.id = ? AND student.is_deleted = 0
+        AND l.is_deleted = 0 AND l.counsellor_id IS NOT NULL
+        AND (student.business_id IS NULL OR l.business_id = student.business_id OR l.business_id IS NULL)
+        AND l.id = (
+          SELECT MAX(x.id) FROM leads x
+           WHERE x.is_deleted = 0 AND x.counsellor_id IS NOT NULL
+             AND (x.user_id = student.id OR LOWER(TRIM(x.email)) = LOWER(TRIM(student.email)))
+             AND (student.business_id IS NULL OR x.business_id = student.business_id OR x.business_id IS NULL)
+        )`,
+    [userId],
+  );
+  return rows;
 }
 
 const asConversation = (row) => row && ({
@@ -47,9 +75,14 @@ const asMessage = (row) => ({
 async function isConversationCurrentlyAssigned(conversation, role, userId) {
   if (role === "student") {
     const [rows] = await rawDb.query(
-      `SELECT 1 FROM leads l WHERE l.user_id = ? AND l.counsellor_id = ? AND l.is_deleted = 0
-       AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = ? AND x.is_deleted = 0) LIMIT 1`,
-      [userId, conversation.counsellor_id, userId],
+      `SELECT 1 FROM users student JOIN leads l
+         ON (l.user_id = student.id OR LOWER(TRIM(l.email)) = LOWER(TRIM(student.email)))
+        WHERE student.id = ? AND student.is_deleted = 0 AND l.counsellor_id = ? AND l.is_deleted = 0
+          AND (student.business_id IS NULL OR l.business_id = student.business_id OR l.business_id IS NULL)
+          AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.is_deleted = 0 AND x.counsellor_id IS NOT NULL
+            AND (x.user_id = student.id OR LOWER(TRIM(x.email)) = LOWER(TRIM(student.email)))
+            AND (student.business_id IS NULL OR x.business_id = student.business_id OR x.business_id IS NULL)) LIMIT 1`,
+      [userId, conversation.counsellor_id],
     );
     return rows.length > 0;
   }
@@ -57,9 +90,14 @@ async function isConversationCurrentlyAssigned(conversation, role, userId) {
     const counsellorId = await getCounsellorId(userId);
     if (!counsellorId || Number(conversation.counsellor_id) !== Number(counsellorId)) return false;
     const [rows] = await rawDb.query(
-      `SELECT 1 FROM leads l WHERE l.counsellor_id = ? AND l.user_id = ? AND l.is_deleted = 0
-       AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = ? AND x.is_deleted = 0) LIMIT 1`,
-      [counsellorId, conversation.student_id, conversation.student_id],
+      `SELECT 1 FROM users student JOIN leads l
+         ON (l.user_id = student.id OR LOWER(TRIM(l.email)) = LOWER(TRIM(student.email)))
+        WHERE student.id = ? AND student.is_deleted = 0 AND l.counsellor_id = ? AND l.is_deleted = 0
+          AND (student.business_id IS NULL OR l.business_id = student.business_id OR l.business_id IS NULL)
+          AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.is_deleted = 0 AND x.counsellor_id IS NOT NULL
+            AND (x.user_id = student.id OR LOWER(TRIM(x.email)) = LOWER(TRIM(student.email)))
+            AND (student.business_id IS NULL OR x.business_id = student.business_id OR x.business_id IS NULL)) LIMIT 1`,
+      [conversation.student_id, counsellorId],
     );
     return rows.length > 0;
   }
@@ -89,13 +127,19 @@ async function getOrSyncConversation(input) {
 
 async function getAuthorizedConversation(req, conversationId, { allowAdmin = false } = {}) {
   const [rows] = await rawDb.query(
-    "SELECT * FROM chat_conversations WHERE id = ? LIMIT 1",
+    `SELECT cc.*, c.business_id AS counsellor_business_id
+       FROM chat_conversations cc
+       LEFT JOIN counsellors c ON c.id = cc.counsellor_id
+      WHERE cc.id = ? LIMIT 1`,
     [conversationId],
   );
   const conversation = rows[0];
   if (!conversation) return { error: { status: 404, message: "Conversation not found." } };
+  if (req.user.businessId != null && Number(conversation.counsellor_business_id) !== Number(req.user.businessId)) {
+    return { error: { status: 404, message: "Conversation not found." } };
+  }
   const role = String(req.user.role || "").toLowerCase();
-  let authorized = allowAdmin && role === "admin";
+  let authorized = allowAdmin && ["admin", "super_admin"].includes(role);
   if (role === "student") authorized ||= Number(conversation.student_id) === Number(req.user.id);
   if (role === "counsellor") {
     const counsellorId = await getCounsellorId(req.user.id);
@@ -220,24 +264,20 @@ export async function getConversations(req, res) {
     const { id: userId, role, tenantId } = req.user;
     let assignments = [];
     if (role === "student") {
-      const [rows] = await rawDb.query(
-        `SELECT DISTINCT c.id AS counsellor_id, u.name AS counsellor_name, student.name AS student_name,
-                student.created_at AS student_created_at
-         FROM leads l JOIN counsellors c ON c.id = l.counsellor_id AND (c.is_deleted = 0 OR c.is_deleted IS NULL)
-         JOIN users u ON u.id = c.user_id AND u.is_deleted = 0
-         JOIN users student ON student.id = l.user_id AND student.is_deleted = 0
-         WHERE l.user_id = ? AND l.is_deleted = 0 AND l.counsellor_id IS NOT NULL
-           AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = l.user_id AND x.is_deleted = 0)`, [userId]);
-      assignments = rows.map((row) => ({ student_id: Number(userId), ...row }));
+      assignments = await getStudentCounsellorAssignments(userId);
     } else if (role === "counsellor") {
       const counsellorId = await getCounsellorId(userId);
       if (!counsellorId) return res.json([]);
       const [rows] = await rawDb.query(
-        `SELECT l.user_id AS student_id, u.name AS student_name, u.created_at AS student_created_at,
+        `SELECT DISTINCT u.id AS student_id, u.name AS student_name, u.created_at AS student_created_at,
                 ? AS counsellor_id, ? AS counsellor_name
-         FROM leads l JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
-         WHERE l.counsellor_id = ? AND l.is_deleted = 0 AND l.user_id IS NOT NULL
-           AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = l.user_id AND x.is_deleted = 0)`,
+         FROM users u JOIN leads l
+           ON (l.user_id = u.id OR LOWER(TRIM(l.email)) = LOWER(TRIM(u.email)))
+         WHERE u.is_deleted = 0 AND l.counsellor_id = ? AND l.is_deleted = 0
+           AND (u.business_id IS NULL OR l.business_id = u.business_id OR l.business_id IS NULL)
+           AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.is_deleted = 0 AND x.counsellor_id IS NOT NULL
+             AND (x.user_id = u.id OR LOWER(TRIM(x.email)) = LOWER(TRIM(u.email)))
+             AND (u.business_id IS NULL OR x.business_id = u.business_id OR x.business_id IS NULL))`,
         [counsellorId, req.user.name || "Counsellor", counsellorId]);
       assignments = rows;
     }
@@ -280,14 +320,7 @@ export async function startConversation(req, res) {
     const { id: userId, role } = req.user;
     let assignment;
     if (role === "student") {
-      const [rows] = await rawDb.query(
-        `SELECT l.user_id AS student_id, c.id AS counsellor_id, student.name AS student_name,
-                u.name AS counsellor_name, student.created_at AS student_created_at
-         FROM leads l JOIN counsellors c ON c.id = l.counsellor_id AND (c.is_deleted = 0 OR c.is_deleted IS NULL)
-         JOIN users u ON u.id = c.user_id AND u.is_deleted = 0
-         JOIN users student ON student.id = l.user_id AND student.is_deleted = 0
-         WHERE l.user_id = ? AND l.is_deleted = 0 AND l.counsellor_id IS NOT NULL
-           AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.user_id = l.user_id AND x.is_deleted = 0) LIMIT 1`, [userId]);
+      const rows = await getStudentCounsellorAssignments(userId);
       assignment = rows[0];
     } else if (role === "counsellor") {
       const counsellorId = await getCounsellorId(userId);
@@ -323,7 +356,7 @@ export async function markAsRead(req, res) {
     } else if (role === "counsellor") {
       await rawDb.query("UPDATE chat_messages SET is_read = 1 WHERE conversation_id = ? AND sender_role = 'student' AND is_read = 0", [conversationId]);
       await rawDb.query("UPDATE chat_conversations SET counsellor_unread = 0 WHERE id = ?", [conversationId]);
-    } else if (role !== "admin") return res.status(403).json({ message: "Access denied." });
+    } else if (!["admin", "super_admin"].includes(role)) return res.status(403).json({ message: "Access denied." });
     chatSocketManager.broadcastConversation(req.user.tenantId, conversationId, "messages_read", { conversationId, userId: req.user.id, role });
     return res.json({ message: "Messages marked as read." });
   } catch (error) {
@@ -335,10 +368,12 @@ export async function markAsRead(req, res) {
 export async function getAllConversations(req, res) {
   try {
     const { start, end } = req.query;
-    let sql = "SELECT * FROM chat_conversations";
-    const params = [];
-    if (start && end) { sql += " WHERE created_at >= ? AND created_at < ?"; params.push(new Date(start), new Date(end)); }
-    sql += " ORDER BY last_message_at DESC";
+    let sql = `SELECT cc.* FROM chat_conversations cc
+      INNER JOIN counsellors c ON c.id = cc.counsellor_id
+      WHERE ${businessScope(req, "c").sql}`;
+    const params = [...businessScope(req, "c").params];
+    if (start && end) { sql += " AND cc.created_at >= ? AND cc.created_at < ?"; params.push(new Date(start), new Date(end)); }
+    sql += " ORDER BY cc.last_message_at DESC";
     const [rows] = await rawDb.query(sql, params);
     return res.json(rows.map(asConversation));
   } catch (error) {

@@ -19,17 +19,21 @@ const upload = multer({
 });
 
 const parseVaultUpload = upload.fields([{ name: "files", maxCount: 20 }, { name: "file", maxCount: 1 }]);
-const uploadFields = (req, res, next) => parseVaultUpload(req, res, (error) => {
+const inTenantContext = (req, callback) => runWithTenant(
+  { ...req.tenant, db: req.tenantDB, businessId: req.user?.businessId },
+  callback,
+);
+const uploadFields = (req, res, next) => parseVaultUpload(req, res, (error) => inTenantContext(req, () => {
   if (!error) return next();
   const message = error.code === "LIMIT_FILE_SIZE"
     ? "Files must be 5 MB each; a single PDF bundle may be up to 20 MB."
     : error.message || "Could not read the uploaded files.";
   return res.status(400).json({ success: false, message });
-});
-const uploadAdapter = (req, res, next) => {
+}));
+const uploadAdapter = (req, res, next) => inTenantContext(req, () => {
   req.files = req.files?.files || req.files?.file || [];
   next();
-};
+});
 
 router.get("/students/:email/documents", auth, listVaultDocuments);
 router.post("/students/:email/documents", auth, uploadFields, uploadAdapter, uploadVaultDocuments);

@@ -4,33 +4,36 @@ import { uploadVaultFile, deleteFile } from "../services/fileUpload.service.js";
 import { logActivity } from "../services/activityLog.service.js";
 import { notifyDocumentUploaded } from "../services/documentNotification.service.js";
 import { normalizeEmail, validateVaultFile, parseBundlePageRange, matchesDocumentChecklist, canAccessVaultEmail } from "../services/documentVaultRules.js";
+import { businessScope } from "../utils/businessScope.js";
 
 const normalizedStatus = (status) => ({ pending: "in_review", review: "in_review" }[String(status || "").toLowerCase()] || String(status || "uploaded").toLowerCase());
 
-async function getLead(email) {
+async function getLead(req, email) {
+  const scope = businessScope(req, "l");
   const [rows] = await rawDb.query(
     `SELECT l.* FROM leads l
      LEFT JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
-     WHERE LOWER(TRIM(COALESCE(NULLIF(l.email, ''), u.email))) = ? AND l.is_deleted = 0
+     WHERE LOWER(TRIM(COALESCE(NULLIF(l.email, ''), u.email))) = ? AND l.is_deleted = 0 AND ${scope.sql}
      ORDER BY l.user_id IS NULL ASC LIMIT 1`,
-    [email],
+    [email, ...scope.params],
   );
   return rows?.[0] || null;
 }
 
-async function getApplication(applicationId) {
+async function getApplication(req, applicationId) {
+  const scope = businessScope(req, "a");
   const [rows] = await rawDb.query(
     `SELECT a.id, a.user_id, a.lead_id, LOWER(TRIM(COALESCE(l.email, u.email))) AS student_email
      FROM applications a LEFT JOIN leads l ON l.id = a.lead_id
      LEFT JOIN users u ON u.id = COALESCE(a.user_id, l.user_id)
-     WHERE a.id = ? AND a.is_deleted = 0 LIMIT 1`, [applicationId],
+     WHERE a.id = ? AND a.is_deleted = 0 AND ${scope.sql} LIMIT 1`, [applicationId, ...scope.params],
   );
   return rows?.[0] || null;
 }
 
 async function canAccessEmail(req, email, lead) {
   const role = req.user?.role;
-  if (role === "admin" || role === "processing_officer") return true;
+  if (role === "admin" || role === "super_admin" || role === "processing_officer") return true;
   if (role === "student") return canAccessVaultEmail({ role, userEmail: req.user.email, userId: req.user.id, email, lead });
   if (role === "counsellor" && lead) {
     const [rows] = await rawDb.query("SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0 LIMIT 1", [req.user.id]);
@@ -45,12 +48,17 @@ async function resolveTarget(req, res, rawEmail) {
     res.status(400).json({ success: false, message: "A valid student email is required." });
     return null;
   }
-  const lead = await getLead(email);
+  const lead = await getLead(req, email);
   if (!(await canAccessEmail(req, email, lead))) {
     res.status(403).json({ success: false, message: "You are not allowed to access documents for this student." });
     return null;
   }
-  return { email, lead };
+  const businessId = Number(lead?.business_id ?? req.user?.businessId);
+  if (!Number.isInteger(businessId) || businessId < 1) {
+    res.status(400).json({ success: false, message: "A business must be selected before managing document types." });
+    return null;
+  }
+  return { email, lead, businessId };
 }
 
 async function audit({ documentId, email, applicationId = null, action, req, details = null, connection = rawDb }) {
@@ -61,20 +69,20 @@ async function audit({ documentId, email, applicationId = null, action, req, det
   );
 }
 
-async function typeIdFor(value, connection = rawDb) {
+async function typeIdFor(value, businessId, connection = rawDb) {
   const label = String(value || "").trim();
-  if (!label) return null;
+  if (!label || !Number.isInteger(Number(businessId)) || Number(businessId) < 1) return null;
   const [rows] = await connection.query(
-    "SELECT id, name FROM config_values WHERE type='document_type' AND is_deleted=0 AND (LOWER(name)=LOWER(?) OR LOWER(REPLACE(name,' ','_'))=LOWER(?)) LIMIT 1",
-    [label, label.replace(/\s+/g, "_")],
+    "SELECT id, name FROM config_values WHERE type='document_type' AND business_id=? AND is_deleted=0 AND is_active=1 AND (LOWER(name)=LOWER(?) OR LOWER(REPLACE(name,' ','_'))=LOWER(?)) LIMIT 1",
+    [Number(businessId), label, label.replace(/\s+/g, "_")],
   );
   return rows?.[0] || null;
 }
 
-async function findDuplicate(email, docValue, connection = rawDb) {
+async function findDuplicate(email, docValue, businessId, connection = rawDb) {
   const [rows] = await connection.query(
     `SELECT id, status FROM student_documents WHERE LOWER(TRIM(student_email)) = ? AND doc_value = ?
-     AND is_deleted = 0 AND LOWER(status) NOT IN ('rejected') LIMIT 1 FOR UPDATE`, [email, docValue],
+     AND business_id = ? AND is_deleted = 0 AND LOWER(status) NOT IN ('rejected') LIMIT 1 FOR UPDATE`, [email, docValue, Number(businessId)],
   );
   return rows?.[0] || null;
 }
@@ -102,7 +110,7 @@ function validStaffShareFile(file, isBundle) {
 }
 
 async function insertVaultRecord({ file, type, pageRange, target, req, storedFile, applicationId = null, connection = rawDb, notes = "", isReceived = false, isCollective = false, collectiveDocIds = [] }) {
-  const duplicate = await findDuplicate(target.email, type.id, connection);
+  const duplicate = await findDuplicate(target.email, type.id, target.businessId, connection);
   if (duplicate) {
     const [types] = await rawDb.query("SELECT name FROM config_values WHERE id = ? LIMIT 1", [type.id]);
     const error = new Error(`Remove the previous ${types?.[0]?.name || type.name} first, then add the new one.`);
@@ -114,11 +122,11 @@ async function insertVaultRecord({ file, type, pageRange, target, req, storedFil
   const statusHistory = isReceived ? JSON.stringify([{ action: "verified", note: notes || "Document received and verified on upload.", performed_at: uploadedAt.toISOString(), performed_by: req.user.id }]) : null;
   const [result] = await connection.query(
     `INSERT INTO student_documents
-      (student_id, student_email, application_id, doc_value, file_path, original_file_name, mime_type, size_bytes,
+      (student_id, student_email, application_id, business_id, doc_value, file_path, original_file_name, mime_type, size_bytes,
        status, is_received, notes, is_collective, collective_doc_ids, uploaded_by, uploaded_by_id, uploaded_by_role,
        reviewed_by, reviewed_at, page_range, status_history, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
-    [target.lead?.id || null, target.email, applicationId, type.id, storedFile.fileUrl, file.originalname,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+    [target.lead?.id || null, target.email, applicationId, target.businessId, type.id, storedFile.fileUrl, file.originalname,
       file.mimetype, file.size, status, isReceived ? 1 : 0, notes || null, isCollective ? 1 : 0,
       isCollective ? JSON.stringify(collectiveDocIds) : null, req.user.role, req.user.id, req.user.role,
       isReceived ? req.user.id : null, isReceived ? uploadedAt : null, pageRange || null, statusHistory],
@@ -129,8 +137,12 @@ async function insertVaultRecord({ file, type, pageRange, target, req, storedFil
 
 export async function listVaultDocuments(req, res) {
   try {
-    const target = await resolveTarget(req, res, req.params.email);
+    const target = req.documentLead
+      ? { email: normalizeEmail(req.documentLead.email), lead: req.documentLead, businessId: Number(req.documentLead.business_id) }
+      : await resolveTarget(req, res, req.params.email);
     if (!target) return;
+    const leadId = Number(target.lead?.id || 0);
+    const leadUserId = Number(target.lead?.user_id || 0);
     const [rows] = await rawDb.query(
       `SELECT d.id, d.student_email, d.student_id, d.doc_value AS document_type_id, cv.name AS document_type,
         d.file_path AS storage_path, d.file_path, d.original_file_name, d.mime_type, d.size_bytes, d.status, d.notes,
@@ -139,7 +151,14 @@ export async function listVaultDocuments(req, res) {
         d.created_at AS uploaded_at, d.page_range,
         COALESCE((SELECT JSON_ARRAYAGG(adl.application_id) FROM application_document_links adl WHERE adl.document_id=d.id), JSON_ARRAY()) AS application_ids
        FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
-       WHERE LOWER(TRIM(d.student_email))=? AND d.is_deleted=0 ORDER BY d.created_at DESC`, [target.email],
+       WHERE d.is_deleted=0
+         AND (d.business_id=? OR (d.business_id IS NULL AND (
+           d.student_id=? OR (? > 0 AND d.student_id=?) OR LOWER(TRIM(d.student_email))=?
+         )))
+         AND (d.student_id=? OR (? > 0 AND d.student_id=?) OR LOWER(TRIM(d.student_email))=?)
+       ORDER BY d.created_at DESC`,
+      [target.businessId, leadId, leadUserId, leadUserId, target.email,
+        leadId, leadUserId, leadUserId, target.email],
     );
     res.json({ success: true, documents: (rows || []).map((row) => ({ ...row, status: normalizedStatus(row.status), application_ids: typeof row.application_ids === "string" ? JSON.parse(row.application_ids) : row.application_ids })) });
   } catch (error) {
@@ -149,11 +168,12 @@ export async function listVaultDocuments(req, res) {
 }
 
 export async function uploadVaultDocuments(req, res) {
-  const connection = await rawDb.getConnection();
+  let connection;
   const created = [];
   let storedPaths = [];
   let emailLockName = null;
   try {
+    connection = await rawDb.getConnection();
     const target = await resolveTarget(req, res, req.params.email);
     if (!target) return;
     const requestedApplicationId = req.body.applicationId || req.body.application_id || null;
@@ -182,7 +202,7 @@ export async function uploadVaultDocuments(req, res) {
     const isReceived = String(req.body.is_received || "").toLowerCase() === "true";
     const notes = String(req.body.notes || "").trim();
     if (notes.length > 255) return res.status(400).json({ success: false, message: "Notes cannot exceed 255 characters." });
-    if (isReceived && !["admin", "counsellor", "processing_officer"].includes(req.user.role)) {
+    if (isReceived && !["admin", "super_admin", "counsellor", "processing_officer"].includes(req.user.role)) {
       return res.status(403).json({ success: false, message: "Only staff can mark a document as received and verified." });
     }
     let collectiveDocTypes = [];
@@ -213,9 +233,9 @@ export async function uploadVaultDocuments(req, res) {
     const fileTypes = bundleRanges.length ? bundleRanges : isCollective ? collectiveDocTypes.map((documentType) => ({ documentType })) : files.map((file, index) => ({ documentType: files.length === 1 ? req.body.documentType || req.body.doc_type : multipleTypes[index] }));
     const resolvedTypes = [];
     for (const item of fileTypes) {
-      const type = await typeIdFor(item.documentType, connection);
+      const type = await typeIdFor(item.documentType, target.businessId, connection);
       if (!type) throw Object.assign(new Error(`Unknown document type: ${item.documentType || ""}`), { status: 400 });
-      const duplicate = await findDuplicate(target.email, type.id, connection);
+      const duplicate = await findDuplicate(target.email, type.id, target.businessId, connection);
       if (duplicate) throw Object.assign(new Error(`Remove the previous ${type.name} first, then add the new one.`), { status: 409 });
       resolvedTypes.push({ type, pageRange: item.pageRange || null });
     }
@@ -253,28 +273,29 @@ export async function uploadVaultDocuments(req, res) {
     }
     res.status(201).json({ success: true, documents: created });
   } catch (error) {
-    try { await connection.rollback(); } catch {}
+    try { await connection?.rollback(); } catch {}
     for (const fileKey of storedPaths) await deleteFile(fileKey);
     console.error("Upload vault documents error:", error);
     res.status(error.status || 500).json({ success: false, message: error.message || "Could not upload documents." });
   } finally {
     if (emailLockName) {
-      try { await connection.query("SELECT RELEASE_LOCK(?)", [emailLockName]); } catch {}
+      try { await connection?.query("SELECT RELEASE_LOCK(?)", [emailLockName]); } catch {}
     }
-    connection.release();
+    connection?.release();
   }
 }
 
 export async function deleteVaultDocument(req, res) {
   try {
-    const [rows] = await rawDb.query("SELECT * FROM student_documents WHERE id=? AND is_deleted=0 LIMIT 1", [req.params.id]);
+    const scope = businessScope(req, "d");
+    const [rows] = await rawDb.query(`SELECT * FROM student_documents d WHERE d.id=? AND d.is_deleted=0 AND ${scope.sql} LIMIT 1`, [req.params.id, ...scope.params]);
     const document = rows?.[0];
     if (!document) return res.status(404).json({ success: false, message: "Document not found." });
     const email = normalizeEmail(document.student_email);
-    const lead = await getLead(email);
+    const lead = await getLead(req, email);
     if (!(await canAccessEmail(req, email, lead))) return res.status(403).json({ success: false, message: "You are not allowed to remove this document." });
-    if (normalizedStatus(document.status) === "verified" && !["admin", "processing_officer"].includes(req.user.role)) return res.status(403).json({ success: false, message: "Verified documents can only be removed by an admin or processing officer." });
-    await rawDb.query("UPDATE student_documents SET is_deleted=1, updated_at=NOW() WHERE id=?", [document.id]);
+    if (normalizedStatus(document.status) === "verified" && !["admin", "super_admin", "processing_officer"].includes(req.user.role)) return res.status(403).json({ success: false, message: "Verified documents can only be removed by an admin or processing officer." });
+    await rawDb.query(`UPDATE student_documents SET is_deleted=1, updated_at=NOW() WHERE id=? AND business_id=?`, [document.id, document.business_id]);
     await audit({ documentId: document.id, email, action: "delete", req, details: { documentTypeId: document.doc_value, fileName: document.original_file_name || document.file_path, note: document.notes || null } });
     if (lead) await logActivity({ leadId: lead.id, actionType: "document_removed", note: `Removed ${document.original_file_name || "document"}${document.notes ? ` — Note: ${document.notes}` : ""}`, performedBy: req.user.id, performedByRole: req.user.role });
     const [references] = await rawDb.query("SELECT id FROM student_documents WHERE file_path=? AND is_deleted=0 LIMIT 1", [document.file_path]);
@@ -290,13 +311,13 @@ export async function deleteVaultDocument(req, res) {
 }
 
 async function authorizedApplication(req, res, applicationId) {
-  const application = await getApplication(applicationId);
+  const application = await getApplication(req, applicationId);
   if (!application) {
     res.status(404).json({ success: false, message: "Application not found." });
     return null;
   }
   const email = normalizeEmail(application.student_email);
-  const lead = await getLead(email);
+  const lead = await getLead(req, email);
   if (!(await canAccessEmail(req, email, lead))) {
     res.status(403).json({ success: false, message: "You are not allowed to access this application." });
     return null;
@@ -315,7 +336,8 @@ export async function listAvailableApplicationDocuments(req, res) {
        WHERE LOWER(TRIM(d.student_email))=? AND d.is_deleted=0
         AND NOT EXISTS (SELECT 1 FROM application_document_links x WHERE x.application_id=? AND x.document_id=d.id)
         AND (d.application_id IS NULL OR d.application_id<>?)
-       ORDER BY d.created_at DESC`, [target.email, target.application.id, target.application.id],
+       AND ${businessScope(req, "d").sql}
+       ORDER BY d.created_at DESC`, [target.email, target.application.id, target.application.id, ...businessScope(req, "d").params],
     );
     const [checklist] = await rawDb.query("SELECT name FROM config_values WHERE type='document_type' AND is_deleted=0");
     const required = checklist.map((row) => row.name);
@@ -327,8 +349,9 @@ export async function listAvailableApplicationDocuments(req, res) {
 }
 
 export async function attachApplicationDocuments(req, res) {
-  const connection = await rawDb.getConnection();
+  let connection;
   try {
+    connection = await rawDb.getConnection();
     const target = await authorizedApplication(req, res, req.params.id);
     if (!target) return;
     const documentIds = [...new Set((Array.isArray(req.body.documentIds) ? req.body.documentIds : []).map(Number).filter(Number.isInteger))];
@@ -344,8 +367,8 @@ export async function attachApplicationDocuments(req, res) {
     const [docs] = await rawDb.query(
       `SELECT d.id, d.student_email, d.status, cv.name AS document_type
        FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
-       WHERE d.id IN (${documentIds.map(() => "?").join(",")}) AND d.is_deleted=0`,
-      documentIds,
+       WHERE d.id IN (${documentIds.map(() => "?").join(",")}) AND d.is_deleted=0 AND ${businessScope(req, "d").sql}`,
+      [...documentIds, ...businessScope(req, "d").params],
     );
     if (docs.length !== documentIds.length || docs.some((doc) => normalizeEmail(doc.student_email) !== target.email)) return res.status(403).json({ success: false, message: "One or more selected documents do not belong to this student." });
     await connection.beginTransaction();
@@ -375,20 +398,21 @@ export async function attachApplicationDocuments(req, res) {
     })));
     res.json({ success: true, attachedCount: newlyAttachedToCurrent, totalAttachedCount: attachedCount, applicationIds });
   } catch (error) {
-    try { await connection.rollback(); } catch {}
+    try { await connection?.rollback(); } catch {}
     console.error("Attach documents error:", error);
     res.status(500).json({ success: false, message: "Could not attach documents." });
-  } finally { connection.release(); }
+  } finally { connection?.release(); }
 }
 
 export async function detachApplicationDocuments(req, res) {
-  const connection = await rawDb.getConnection();
+  let connection;
   try {
+    connection = await rawDb.getConnection();
     const target = await authorizedApplication(req, res, req.params.id);
     if (!target) return;
     const documentIds = [...new Set((Array.isArray(req.body.documentIds) ? req.body.documentIds : []).map(Number).filter(Number.isInteger))];
     if (!documentIds.length) return res.status(400).json({ success: false, message: "Select at least one document." });
-    const [docs] = await connection.query(`SELECT id, status FROM student_documents WHERE id IN (${documentIds.map(() => "?").join(",")}) AND LOWER(TRIM(student_email))=? AND is_deleted=0`, [...documentIds, target.email]);
+    const [docs] = await connection.query(`SELECT id, status FROM student_documents WHERE id IN (${documentIds.map(() => "?").join(",")}) AND LOWER(TRIM(student_email))=? AND is_deleted=0 AND ${businessScope(req).sql}`, [...documentIds, target.email, ...businessScope(req).params]);
     if (docs.length !== documentIds.length) return res.status(403).json({ success: false, message: "One or more selected documents do not belong to this student." });
     if (req.user.role === "student" && docs.some((doc) => normalizedStatus(doc.status) === "verified")) return res.status(403).json({ success: false, message: "Students cannot detach verified documents." });
     await connection.beginTransaction();
@@ -406,24 +430,38 @@ export async function detachApplicationDocuments(req, res) {
     await connection.commit();
     res.json({ success: true, detachedCount });
   } catch (error) {
-    try { await connection.rollback(); } catch {}
+    try { await connection?.rollback(); } catch {}
     console.error("Detach documents error:", error);
     res.status(500).json({ success: false, message: "Could not detach documents." });
-  } finally { connection.release(); }
+  } finally { connection?.release(); }
 }
 
 export async function listLeadDocuments(req, res) {
   try {
+    const leadScope = businessScope(req, "l");
     const [leads] = await rawDb.query(
-      `SELECT l.id, COALESCE(NULLIF(TRIM(l.email), ''), u.email) AS email
+      `SELECT l.id, l.user_id, l.business_id,
+              COALESCE(NULLIF(TRIM(l.email), ''), u.email) AS email,
+              u.email AS user_email
        FROM leads l LEFT JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
-       WHERE l.id = ? AND l.is_deleted = 0 LIMIT 1`,
-      [req.params.id],
+       WHERE l.id = ? AND l.is_deleted = 0 AND ${leadScope.sql}
+       LIMIT 1`,
+      [req.params.id, ...leadScope.params],
     );
     const lead = leads?.[0];
     if (!lead) return res.status(404).json({ success: false, message: "Lead not found." });
-    const target = await resolveTarget(req, res, lead.email);
-    if (!target) return;
+    // Lead details are available to counsellors within their business. Match
+    // that read access here, while keeping the requested lead ID and business
+    // as the document owner so same-email records in another business cannot
+    // be substituted or exposed.
+    const counsellorCanViewBusinessLead = req.user?.role === "counsellor"
+      && Number.isInteger(Number(req.user?.businessId))
+      && Number(req.user.businessId) > 0
+      && Number(lead.business_id) === Number(req.user.businessId);
+    if (!counsellorCanViewBusinessLead && !(await canAccessEmail(req, normalizeEmail(lead.email), lead))) {
+      return res.status(403).json({ success: false, message: "You are not allowed to access documents for this student." });
+    }
+    req.documentLead = lead;
     req.params.email = lead.email;
     return listVaultDocuments(req, res);
   } catch (error) {

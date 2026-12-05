@@ -34,16 +34,49 @@ export default async function auth(req, res, next) {
         if (!user) return res.status(401).json({ success: false, message: "User not found. Please login again." });
         if (Number(user.is_active) === 0) return res.status(401).json({ success: false, message: "Account is deactivated." });
 
+        let businessId = user.business_id == null ? null : Number(user.business_id);
+        if (user.role === "super_admin" && req.headers["x-business-id"] != null) {
+            const requestedBusiness = String(req.headers["x-business-id"]).trim();
+            if (requestedBusiness.toLowerCase() === "all") {
+                businessId = null;
+            } else {
+                const selectedBusinessId = Number(requestedBusiness);
+                if (!Number.isSafeInteger(selectedBusinessId) || selectedBusinessId < 1) {
+                return res.status(400).json({ success: false, message: "Invalid selected business." });
+                }
+                const [selectedBusinesses] = await tenant.db.execute(
+                    "SELECT id FROM businesses WHERE id = ? AND status = 'active' LIMIT 1",
+                    [selectedBusinessId],
+                );
+                if (!selectedBusinesses.length) {
+                    return res.status(403).json({ success: false, message: "The selected business is inactive or unavailable." });
+                }
+                businessId = selectedBusinessId;
+            }
+        }
+
         req.user = {
             id: user.id,
             name: user.name,
+            username: user.username,
             email: user.email,
             role: user.role,
+            businessId,
+            selectedBusinessId: user.role === "super_admin" ? businessId : null,
             is_active: user.is_active,
             tenantId: tenant.id,
             companyCode: tenant.code,
         };
-        return runWithTenant(tenant, next);
+        // Only Super Admin is global. Any account without an assigned business
+        // must be repaired/mapped before it can access tenant-owned data.
+        if (user.role !== "super_admin" && user.business_id == null) {
+            return res.status(403).json({ success: false, message: "This account is not assigned to a business." });
+        }
+        if (user.role !== "super_admin" && user.business_id != null) {
+            const [businesses] = await tenant.db.execute("SELECT id FROM businesses WHERE id = ? AND status = 'active' LIMIT 1", [user.business_id]);
+            if (!businesses.length) return res.status(403).json({ success: false, message: "Your assigned business is inactive or unavailable." });
+        }
+        return runWithTenant({ ...tenant, businessId: req.user.businessId }, next);
     } catch (error) {
         if (error.name === "TokenExpiredError") return res.status(401).json({ success: false, message: "Session expired. Please login again.", code: "TOKEN_EXPIRED" });
         if ((error.code && ["ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND"].includes(error.code)) || /database configuration|database credentials|connection capacity/i.test(error.message || "")) {
@@ -80,7 +113,7 @@ export async function tenantContext(req, res, next) {
 export function authorize(...roles) {
     return (req, res, next) => {
         if (!req.user) return res.status(401).json({ success: false, message: "Unauthorized" });
-        if (!roles.includes(req.user.role)) return res.status(403).json({ success: false, message: `Role ${req.user.role} is not authorized` });
+        if (!roles.includes(req.user.role) && !(req.user.role === "super_admin" && roles.includes("admin"))) return res.status(403).json({ success: false, message: `Role ${req.user.role} is not authorized` });
         next();
     };
 }

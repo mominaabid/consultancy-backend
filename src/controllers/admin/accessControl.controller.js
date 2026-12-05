@@ -7,6 +7,14 @@ const ROLE_MODULES = {
   processing_officer: ["dashboard", "applications"],
 };
 
+// Business admins always manage their own business. A global Super Admin may
+// optionally select a business with ?businessId=...; the default is business 1.
+function permissionBusinessId(req) {
+  if (req.user?.role !== "super_admin") return Number(req.user?.businessId);
+  const requested = req.params.businessId || req.query.businessId || req.body?.businessId;
+  return requested == null || requested === "" ? 1 : Number(requested);
+}
+
 // GET permissions for a role (admin-only management view)
 export async function getRolePermissions(req, res) {
   try {
@@ -16,9 +24,11 @@ export async function getRolePermissions(req, res) {
       return res.status(400).json({ success: false, message: "Unknown role" });
     }
 
+    const businessId = permissionBusinessId(req);
+    if (!Number.isInteger(businessId) || businessId < 1) return res.status(400).json({ success: false, message: "A valid business is required." });
     const [rows] = await rawDb.query(
-      "SELECT module_key, is_enabled FROM role_module_permissions WHERE role = ?",
-      [role],
+      "SELECT module_key, is_enabled FROM role_module_permissions WHERE business_id = ? AND role = ?",
+      [businessId, role],
     );
     const stored = new Map(rows.map((r) => [r.module_key, !!r.is_enabled]));
     const permissions = modules.map((m) => ({
@@ -26,7 +36,7 @@ export async function getRolePermissions(req, res) {
       is_enabled: stored.has(m) ? stored.get(m) : true,
     }));
 
-    res.json({ success: true, data: { role, permissions } });
+    res.json({ success: true, data: { role, business_id: businessId, permissions } });
   } catch (error) {
     console.error("Get role permissions error:", error);
     res.status(500).json({ success: false, message: error.message });
@@ -47,18 +57,23 @@ export async function updateRolePermissions(req, res) {
       return res.status(400).json({ success: false, message: "permissions object is required" });
     }
 
+    const businessId = permissionBusinessId(req);
+    if (!Number.isInteger(businessId) || businessId < 1) return res.status(400).json({ success: false, message: "A valid business is required." });
+    const [businessRows] = await rawDb.query("SELECT id FROM businesses WHERE id = ? AND status = 'active' LIMIT 1", [businessId]);
+    if (!businessRows.length) return res.status(404).json({ success: false, message: "Business not found or inactive." });
+
     for (const moduleKey of Object.keys(permissions)) {
       if (!modules.includes(moduleKey)) continue;
       const isEnabled = !!permissions[moduleKey];
       await rawDb.query(
-        `INSERT INTO role_module_permissions (role, module_key, is_enabled)
-         VALUES (?, ?, ?)
+        `INSERT INTO role_module_permissions (business_id, role, module_key, is_enabled)
+         VALUES (?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE is_enabled = VALUES(is_enabled)`,
-        [role, moduleKey, isEnabled],
+        [businessId, role, moduleKey, isEnabled],
       );
     }
 
-    res.json({ success: true, message: "Permissions updated." });
+    res.json({ success: true, message: "Permissions updated.", data: { business_id: businessId } });
   } catch (error) {
     console.error("Update role permissions error:", error);
     res.status(500).json({ success: false, message: error.message });
@@ -75,16 +90,18 @@ export async function getMyModuleAccess(req, res) {
       return res.json({ success: true, data: { role, permissions: {} } });
     }
 
+    const businessId = Number(req.user.businessId);
+    if (!Number.isInteger(businessId) || businessId < 1) return res.status(403).json({ success: false, message: "Your account is not assigned to a business." });
     const [rows] = await rawDb.query(
-      "SELECT module_key, is_enabled FROM role_module_permissions WHERE role = ?",
-      [role],
+      "SELECT module_key, is_enabled FROM role_module_permissions WHERE business_id = ? AND role = ?",
+      [businessId, role],
     );
     const stored = new Map(rows.map((r) => [r.module_key, !!r.is_enabled]));
     const permissions = {};
     modules.forEach((m) => {
       permissions[m] = stored.has(m) ? stored.get(m) : true;
     });
-    res.json({ success: true, data: { role, permissions } });
+    res.json({ success: true, data: { role, business_id: businessId, permissions } });
   } catch (error) {
     console.error("Get my module access error:", error);
     res.status(500).json({ success: false, message: error.message });
@@ -96,7 +113,7 @@ export function requireModule(moduleKey) {
   return async (req, res, next) => {
     try {
       const role = req.user?.role;
-      if (role === "admin") return next();
+      if (role === "admin" || role === "super_admin") return next();
       if (!ROLE_MODULES[role]) return next();
       if (!ROLE_MODULES[role].includes(moduleKey)) {
         return res.status(403).json({
@@ -105,9 +122,11 @@ export function requireModule(moduleKey) {
         });
       }
 
+      const businessId = Number(req.user?.businessId);
+      if (!Number.isInteger(businessId) || businessId < 1) return res.status(403).json({ success: false, message: "Your account is not assigned to a business." });
       const [rows] = await rawDb.query(
-        "SELECT is_enabled FROM role_module_permissions WHERE role = ? AND module_key = ?",
-        [role, moduleKey],
+        "SELECT is_enabled FROM role_module_permissions WHERE business_id = ? AND role = ? AND module_key = ?",
+        [businessId, role, moduleKey],
       );
       const isEnabled = rows.length > 0 ? !!rows[0].is_enabled : true;
       if (!isEnabled) {
@@ -123,3 +142,4 @@ export function requireModule(moduleKey) {
     }
   };
 }
+
