@@ -33,6 +33,25 @@ export async function getMessages(req, res) {
         [peerId, req.user.id],
       );
 
+      // Keep the notification bell in sync with the DM thread. Notification
+      // metadata stores the sender ID, so clear only alerts for this peer.
+      const unreadNotifications = await db.Notification.findAll({
+        where: { user_id: req.user.id, type: "staff_chat_message", is_read: 0 },
+      });
+      const notificationIds = unreadNotifications
+        .filter((notification) => {
+          let metadata = notification.metadata;
+          if (typeof metadata === "string") {
+            try { metadata = JSON.parse(metadata); } catch { metadata = {}; }
+          }
+          return Number(metadata?.senderId) === peerId;
+        })
+        .map((notification) => notification.id)
+        .filter((id) => id != null);
+      await Promise.all(notificationIds.map((id) =>
+        db.Notification.update({ is_read: 1 }, { where: { id, user_id: req.user.id } }),
+      ));
+
       return res.json({ success: true, messages: rows.reverse() });
     }
 

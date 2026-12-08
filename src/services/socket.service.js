@@ -1,4 +1,4 @@
-// src/services/socket.service.js
+﻿// src/services/socket.service.js
 import { Server } from "socket.io";
 import jwt from "jsonwebtoken";
 import db from "../models/mysql/index.js";
@@ -43,7 +43,7 @@ class StaffSocketManager {
           return next(new Error("Only staff roles can use this channel"));
         }
 
-        socket.user = { id: user.id, name: user.name, role: user.role, tenantId: tenant.id, companyCode: tenant.code };
+        socket.user = { id: user.id, name: user.name, role: user.role, businessId: user.business_id == null ? null : Number(user.business_id), tenantId: tenant.id, companyCode: tenant.code };
         socket.tenant = tenant;
         next();
       } catch (err) {
@@ -85,7 +85,7 @@ class StaffSocketManager {
         if (!user || !["student", "counsellor", "admin"].includes(String(user.role).toLowerCase())) {
           return next(new Error("This account cannot use chat"));
         }
-        socket.user = { id: Number(user.id), name: user.name, role: String(user.role).toLowerCase(), tenantId: tenant.id };
+        socket.user = { id: Number(user.id), name: user.name, role: String(user.role).toLowerCase(), businessId: user.business_id == null ? null : Number(user.business_id), tenantId: tenant.id };
         socket.tenant = tenant;
         next();
       } catch (error) {
@@ -112,9 +112,12 @@ class StaffSocketManager {
         if (!Number.isSafeInteger(conversationId) || conversationId < 1) return acknowledge({ ok: false, message: "Invalid conversation." });
         try {
           const authorized = await runWithTenant(socket.tenant, async () => {
-            const [rows] = await rawDb.query("SELECT * FROM chat_conversations WHERE id = ? LIMIT 1", [conversationId]);
+            const [rows] = await rawDb.query(`SELECT cc.*, c.business_id AS conversation_business_id
+              FROM chat_conversations cc LEFT JOIN counsellors c ON c.id = cc.counsellor_id
+              WHERE cc.id = ? LIMIT 1`, [conversationId]);
             const conversation = rows[0];
             if (!conversation) return false;
+            if (socket.user.businessId != null && Number(conversation.conversation_business_id) !== socket.user.businessId) return false;
             if (socket.user.role === "admin") return true;
             if (socket.user.role === "student") return Number(conversation.student_id) === socket.user.id;
             const [counsellors] = await rawDb.query("SELECT id FROM counsellors WHERE user_id = ? AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1", [socket.user.id]);
@@ -136,9 +139,12 @@ class StaffSocketManager {
         if (!Number.isSafeInteger(conversationId) || conversationId < 1) return;
         try {
           const authorized = await runWithTenant(socket.tenant, async () => {
-            const [rows] = await rawDb.query("SELECT * FROM chat_conversations WHERE id = ? LIMIT 1", [conversationId]);
+            const [rows] = await rawDb.query(`SELECT cc.*, c.business_id AS conversation_business_id
+              FROM chat_conversations cc LEFT JOIN counsellors c ON c.id = cc.counsellor_id
+              WHERE cc.id = ? LIMIT 1`, [conversationId]);
             const conversation = rows[0];
             if (!conversation) return false;
+            if (socket.user.businessId != null && Number(conversation.conversation_business_id) !== socket.user.businessId) return false;
             if (socket.user.role === "admin") return false;
             if (socket.user.role === "student") {
               if (Number(conversation.student_id) !== socket.user.id) return false;

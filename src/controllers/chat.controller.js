@@ -21,6 +21,40 @@ async function getUserIdFromCounsellorId(counsellorId) {
   return rows[0]?.user_id ?? null;
 }
 
+const chatTenantColumnByPool = new WeakMap();
+const chatMessageTenantColumnByPool = new WeakMap();
+async function chatConversationsHasTenantId() {
+  const tenantPool = rawDb.tenantContext?.db;
+  if (!tenantPool || typeof tenantPool !== "object") return false;
+  if (!chatTenantColumnByPool.has(tenantPool)) {
+    const check = rawDb.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = DATABASE() AND table_name = 'chat_conversations' AND column_name = 'tenant_id' LIMIT 1`,
+    ).then(([rows]) => rows.length > 0).catch((error) => {
+      chatTenantColumnByPool.delete(tenantPool);
+      throw error;
+    });
+    chatTenantColumnByPool.set(tenantPool, check);
+  }
+  return chatTenantColumnByPool.get(tenantPool);
+}
+
+async function chatMessagesHasTenantId() {
+  const tenantPool = rawDb.tenantContext?.db;
+  if (!tenantPool || typeof tenantPool !== "object") return false;
+  if (!chatMessageTenantColumnByPool.has(tenantPool)) {
+    const check = rawDb.query(
+      `SELECT 1 FROM information_schema.columns
+       WHERE table_schema = DATABASE() AND table_name = 'chat_messages' AND column_name = 'tenant_id' LIMIT 1`,
+    ).then(([rows]) => rows.length > 0).catch((error) => {
+      chatMessageTenantColumnByPool.delete(tenantPool);
+      throw error;
+    });
+    chatMessageTenantColumnByPool.set(tenantPool, check);
+  }
+  return chatMessageTenantColumnByPool.get(tenantPool);
+}
+
 // A student's lead can predate account creation or be a duplicate lead whose
 // user_id was never linked. Resolve the assignment by the authenticated account
 // first, then by its email within the same business, and prefer the latest
@@ -72,17 +106,29 @@ const asMessage = (row) => ({
   updatedAt: row.updated_at,
 });
 
-async function isConversationCurrentlyAssigned(conversation, role, userId) {
+async function conversationLeadIds(req, conversation) {
+  const scope = businessScope(req, "l");
+  const [rows] = await rawDb.query(
+    `SELECT l.id FROM leads l
+       LEFT JOIN users student ON student.id = ? AND student.is_deleted = 0
+      WHERE l.is_deleted = 0 AND ${scope.sql}
+        AND (l.user_id = ? OR (student.email IS NOT NULL AND LOWER(TRIM(l.email)) = LOWER(TRIM(student.email))))`,
+    [conversation.student_id, ...scope.params, conversation.student_id],
+  );
+  return rows.map((row) => Number(row.id));
+}
+
+async function isConversationCurrentlyAssigned(req, conversation, role, userId) {
   if (role === "student") {
     const [rows] = await rawDb.query(
-      `SELECT 1 FROM users student JOIN leads l
+      `SELECT 1 FROM users student
+       JOIN counsellors c ON c.id = ? AND (c.is_deleted = 0 OR c.is_deleted IS NULL)
+       JOIN leads l
          ON (l.user_id = student.id OR LOWER(TRIM(l.email)) = LOWER(TRIM(student.email)))
         WHERE student.id = ? AND student.is_deleted = 0 AND l.counsellor_id = ? AND l.is_deleted = 0
           AND (student.business_id IS NULL OR l.business_id = student.business_id OR l.business_id IS NULL)
-          AND l.id = (SELECT MAX(x.id) FROM leads x WHERE x.is_deleted = 0 AND x.counsellor_id IS NOT NULL
-            AND (x.user_id = student.id OR LOWER(TRIM(x.email)) = LOWER(TRIM(student.email)))
-            AND (student.business_id IS NULL OR x.business_id = student.business_id OR x.business_id IS NULL)) LIMIT 1`,
-      [userId, conversation.counsellor_id],
+        LIMIT 1`,
+      [conversation.counsellor_id, userId, conversation.counsellor_id],
     );
     return rows.length > 0;
   }
@@ -104,23 +150,36 @@ async function isConversationCurrentlyAssigned(conversation, role, userId) {
   return false;
 }
 
-async function getOrSyncConversation(input) {
+export async function getOrSyncConversation(input) {
   const studentId = input.studentId ?? input.student_id;
   const counsellorId = input.counsellorId ?? input.counsellor_id;
   const studentName = input.studentName ?? input.student_name;
   const counsellorName = input.counsellorName ?? input.counsellor_name;
   const studentCreatedAt = input.studentCreatedAt ?? input.student_created_at;
+  const hasTenantId = await chatConversationsHasTenantId();
+  const tenantId = input.tenantId ?? rawDb.tenantContext?.id;
+  if (hasTenantId && (tenantId == null || !Number.isSafeInteger(Number(tenantId)))) {
+    throw new Error("Tenant ID is required to sync this chat conversation.");
+  }
+  const columns = hasTenantId
+    ? "tenant_id, student_id, counsellor_id, student_name, counsellor_name, student_account_created_at, last_message, last_message_at"
+    : "student_id, counsellor_id, student_name, counsellor_name, student_account_created_at, last_message, last_message_at";
+  const valuesSql = hasTenantId ? "?, ?, ?, ?, ?, ?, '', COALESCE(?, CURRENT_TIMESTAMP)" : "?, ?, ?, ?, ?, '', COALESCE(?, CURRENT_TIMESTAMP)";
+  const values = hasTenantId
+    ? [Number(tenantId), studentId, counsellorId, studentName || "Student", counsellorName || "Counsellor", studentCreatedAt || null, studentCreatedAt || null]
+    : [studentId, counsellorId, studentName || "Student", counsellorName || "Counsellor", studentCreatedAt || null, studentCreatedAt || null];
   await rawDb.query(
-    `INSERT INTO chat_conversations
-      (student_id, counsellor_id, student_name, counsellor_name, student_account_created_at, last_message, last_message_at)
-     VALUES (?, ?, ?, ?, ?, '', COALESCE(?, CURRENT_TIMESTAMP))
+    `INSERT INTO chat_conversations (${columns})
+     VALUES (${valuesSql})
      ON DUPLICATE KEY UPDATE student_name = VALUES(student_name), counsellor_name = VALUES(counsellor_name),
        student_account_created_at = COALESCE(VALUES(student_account_created_at), student_account_created_at)`,
-    [studentId, counsellorId, studentName || "Student", counsellorName || "Counsellor", studentCreatedAt || null, studentCreatedAt || null],
+    values,
   );
+  const tenantClause = hasTenantId ? " AND tenant_id = ?" : "";
+  const selectParams = hasTenantId ? [studentId, counsellorId, Number(tenantId)] : [studentId, counsellorId];
   const [rows] = await rawDb.query(
-    "SELECT * FROM chat_conversations WHERE student_id = ? AND counsellor_id = ? LIMIT 1",
-    [studentId, counsellorId],
+    `SELECT * FROM chat_conversations WHERE student_id = ? AND counsellor_id = ?${tenantClause} LIMIT 1`,
+    selectParams,
   );
   return asConversation(rows[0]);
 }
@@ -159,7 +218,7 @@ export async function sendMessage(req, res) {
 
     const { conversation, error } = await getAuthorizedConversation(req, parsedId);
     if (error) return res.status(error.status).json({ message: error.message });
-    if (!(await isConversationCurrentlyAssigned(conversation, req.user.role, req.user.id))) {
+    if (!(await isConversationCurrentlyAssigned(req, conversation, req.user.role, req.user.id))) {
       return res.status(403).json({ message: "Cannot send message: this counsellor/student is no longer assigned." });
     }
 
@@ -170,14 +229,26 @@ export async function sendMessage(req, res) {
       : Number(conversation.student_id);
     if (!recipientId) return res.status(409).json({ message: "The other chat participant is unavailable." });
 
+    const hasTenantId = await chatMessagesHasTenantId();
+    const tenantId = req.tenant?.id ?? req.user.tenantId ?? rawDb.tenantContext?.id;
+    if (hasTenantId && (!Number.isSafeInteger(Number(tenantId)) || Number(tenantId) < 1)) {
+      return res.status(500).json({ message: "Tenant context is required to save this chat message." });
+    }
+    const messageColumns = hasTenantId
+      ? "tenant_id, conversation_id, sender_id, sender_role, sender_name, content, type, is_read"
+      : "conversation_id, sender_id, sender_role, sender_name, content, type, is_read";
+    const messageValues = hasTenantId
+      ? [Number(tenantId), parsedId, req.user.id, senderRole, req.user.name || "", content]
+      : [parsedId, req.user.id, senderRole, req.user.name || "", content];
+    const placeholders = hasTenantId ? "?, ?, ?, ?, ?, ?, 'text', 0" : "?, ?, ?, ?, ?, 'text', 0";
+
     const connection = await rawDb.getConnection();
     let message;
     try {
       await connection.beginTransaction();
       const [insert] = await connection.query(
-        `INSERT INTO chat_messages (conversation_id, sender_id, sender_role, sender_name, content, type, is_read)
-         VALUES (?, ?, ?, ?, ?, 'text', 0)`,
-        [parsedId, req.user.id, senderRole, req.user.name || "", content],
+        `INSERT INTO chat_messages (${messageColumns}) VALUES (${placeholders})`,
+        messageValues,
       );
       const unreadColumn = isStudent ? "counsellor_unread" : "student_unread";
       await connection.query(
@@ -201,7 +272,7 @@ export async function sendMessage(req, res) {
     chatSocketManager.sendUserEvent(req.user.tenantId, recipientId, "new_message_notification", notification);
     chatSocketManager.sendUserEvent(req.user.tenantId, req.user.id, "new_message_notification", { ...notification, isFromMe: true });
 
-    const senderLabel = senderRole === "counsellor" ? "Counsellor" : "Student";
+    const senderLabel = senderRole === "student" ? "Student" : senderRole === "counsellor" ? "Counsellor" : "Staff";
     const sseEvent = {
       type: "new_chat_message", message: `${senderLabel} ${req.user.name}: ${content}`,
       senderName: req.user.name, senderRole, conversationId: parsedId, preview, timestamp: new Date().toISOString(),
@@ -232,7 +303,7 @@ export async function sendTyping(req, res) {
     const parsedId = Number(conversationId);
     const { conversation, error } = await getAuthorizedConversation(req, parsedId);
     if (error) return res.status(error.status).json({ message: error.message });
-    if (!(await isConversationCurrentlyAssigned(conversation, req.user.role, req.user.id))) return res.status(403).json({ message: "Conversation is no longer assigned." });
+    if (!(await isConversationCurrentlyAssigned(req, conversation, req.user.role, req.user.id))) return res.status(403).json({ message: "Conversation is no longer assigned." });
     chatSocketManager.broadcastConversation(req.user.tenantId, parsedId, isTyping ? "typing_start" : "typing_stop", {
       userId: req.user.id, userName: req.user.name, role: req.user.role,
     });
@@ -356,7 +427,13 @@ export async function markAsRead(req, res) {
     } else if (role === "counsellor") {
       await rawDb.query("UPDATE chat_messages SET is_read = 1 WHERE conversation_id = ? AND sender_role = 'student' AND is_read = 0", [conversationId]);
       await rawDb.query("UPDATE chat_conversations SET counsellor_unread = 0 WHERE id = ?", [conversationId]);
-    } else if (!["admin", "super_admin"].includes(role)) return res.status(403).json({ message: "Access denied." });
+    } else if (["admin", "super_admin"].includes(role)) {
+      // Admins can inspect all conversations, but do not own either unread counter.
+    } else {
+      if (!(await isConversationCurrentlyAssigned(req, conversation, role, req.user.id))) return res.status(404).json({ message: "Conversation not found." });
+      await rawDb.query("UPDATE chat_messages SET is_read = 1 WHERE conversation_id = ? AND sender_role = 'student' AND is_read = 0", [conversationId]);
+      await rawDb.query("UPDATE chat_conversations SET counsellor_unread = 0 WHERE id = ?", [conversationId]);
+    }
     chatSocketManager.broadcastConversation(req.user.tenantId, conversationId, "messages_read", { conversationId, userId: req.user.id, role });
     return res.json({ message: "Messages marked as read." });
   } catch (error) {

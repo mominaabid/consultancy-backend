@@ -10,6 +10,76 @@ import { businessScope } from "../../utils/businessScope.js";
 import rawDb from "../../config/db.js";
 const { Document, Lead, User, Application } = db;
 
+async function findLeadForDocument(req, document) {
+  const scope = businessScope(req, "l");
+  const studentId = Number(document.student_id) || null;
+  const [rows] = await rawDb.query(
+    `SELECT l.* FROM leads l
+       LEFT JOIN users u ON u.id = l.user_id AND u.is_deleted = 0
+      WHERE l.is_deleted = 0 AND ${scope.sql}
+        AND (
+          l.id = ? OR l.user_id = ?
+          OR LOWER(TRIM(COALESCE(NULLIF(l.email, ''), u.email))) = LOWER(TRIM(?))
+          OR EXISTS (
+            SELECT 1 FROM applications a
+            LEFT JOIN application_document_links adl ON adl.application_id = a.id
+            WHERE a.is_deleted = 0
+              AND (a.id = ? OR adl.document_id = ?)
+              AND (a.lead_id = l.id OR (l.user_id IS NOT NULL AND a.user_id = l.user_id))
+          )
+        )
+      ORDER BY (l.id = ?) DESC, l.id DESC LIMIT 1`,
+    [...scope.params, studentId, studentId, document.student_email || "", document.application_id || null, document.id, studentId],
+  );
+  return rows?.[0] || null;
+}
+
+async function canReviewDocument(req, document, lead) {
+  const role = String(req.user?.role || "").toLowerCase();
+  const businessId = req.user?.businessId == null ? null : Number(req.user.businessId);
+  const documentBusinessId = document.business_id == null ? null : Number(document.business_id);
+  const leadBusinessId = lead?.business_id == null ? null : Number(lead.business_id);
+  const inBusiness = businessId == null || (documentBusinessId == null
+    ? leadBusinessId === businessId
+    : documentBusinessId === businessId);
+
+  if (role === "super_admin") return true;
+  if (!inBusiness) return false;
+  if (role === "admin") return true;
+
+  if (role === "counsellor") {
+    const [rows] = await rawDb.query(
+      "SELECT id FROM counsellors WHERE user_id = ? AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1",
+      [req.user.id],
+    );
+    return Boolean(rows?.[0]?.id && lead && Number(lead.counsellor_id) === Number(rows[0].id));
+  }
+
+  if (role === "processing_officer") {
+    const [rows] = await rawDb.query(
+      "SELECT id FROM processing_officers WHERE user_id = ? AND (is_deleted = 0 OR is_deleted IS NULL) LIMIT 1",
+      [req.user.id],
+    );
+    const officerId = rows?.[0]?.id;
+    if (!officerId) return false;
+    if (lead && Number(lead.assigned_processing_officer_id) === Number(officerId)) return true;
+
+    const scope = businessScope(req, "a");
+    const [applications] = await rawDb.query(
+      `SELECT 1 FROM applications a
+       LEFT JOIN application_document_links adl ON adl.application_id = a.id
+       WHERE a.is_deleted = 0 AND ${scope.sql} AND a.processing_officer_id = ?
+         AND (a.id = ? OR adl.document_id = ?)
+         AND (? IS NULL OR a.lead_id = ? OR a.user_id = ?)
+       LIMIT 1`,
+      [...scope.params, officerId, document.application_id || null, document.id, lead?.id ?? null, lead?.id ?? null, lead?.user_id ?? null],
+    );
+    return applications.length > 0;
+  }
+
+  return false;
+}
+
 export async function getAllDocuments(req, res) {
   try {
     // ✅ Rewritten with raw SQL: lead.counsellor_id stores the COUNSELLORS-table
@@ -208,39 +278,11 @@ export async function verifyDocument(req, res) {
     }
 
     const document = docRows[0];
-
-    // ✅ Check permission
-    const [leadRows] = await rawDb.query(
-      'SELECT * FROM leads WHERE id = ? AND is_deleted = 0',
-      [document.student_id]
-    );
-
-    const lead = leadRows?.[0];
-    const isAdmin = ["admin", "super_admin"].includes(req.user.role);
-
-    // ✅ NOTE: lead.counsellor_id stores the COUNSELLORS-table record ID,
-    // NOT the users-table ID. We must resolve the logged-in counsellor's own
-    // record ID before comparing, otherwise valid assignments are rejected.
-    if (!isAdmin) {
-      if (req.user.role === "processing_officer") {
-        // Processing officers can review documents in the centralized vault,
-        // including documents uploaded before an application exists.
-      } else {
-        const [counsellorRows] = await rawDb.query(
-          'SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0 LIMIT 1',
-          [req.user.id]
-        );
-        const counsellorRecordId = counsellorRows?.[0]?.id;
-
-        if (!counsellorRecordId || !lead || lead.counsellor_id !== counsellorRecordId) {
-          return res
-            .status(403)
-            .json({ message: "Access denied - Student not assigned to you" });
-        }
-      }
+    const lead = await findLeadForDocument(req, document);
+    if (!(await canReviewDocument(req, document, lead))) {
+      return res.status(404).json({ message: "Document not found" });
     }
 
-    // ✅ Update document status
     await rawDb.query(
       `UPDATE student_documents
        SET status = 'verified', reviewed_by = ?, reviewed_at = NOW(), updated_at = NOW()
@@ -308,39 +350,11 @@ export async function rejectDocument(req, res) {
     }
 
     const document = docRows[0];
-
-    // ✅ Check permission
-    const [leadRows] = await rawDb.query(
-      'SELECT * FROM leads WHERE id = ? AND is_deleted = 0',
-      [document.student_id]
-    );
-
-    const lead = leadRows?.[0];
-    const isAdmin = ["admin", "super_admin"].includes(req.user.role);
-
-    // ✅ NOTE: lead.counsellor_id stores the COUNSELLORS-table record ID,
-    // NOT the users-table ID. We must resolve the logged-in counsellor's own
-    // record ID before comparing, otherwise valid assignments are rejected.
-    if (!isAdmin) {
-      if (req.user.role === "processing_officer") {
-        // Processing officers can review documents in the centralized vault,
-        // including documents uploaded before an application exists.
-      } else {
-        const [counsellorRows] = await rawDb.query(
-          'SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0 LIMIT 1',
-          [req.user.id]
-        );
-        const counsellorRecordId = counsellorRows?.[0]?.id;
-
-        if (!counsellorRecordId || !lead || lead.counsellor_id !== counsellorRecordId) {
-          return res
-            .status(403)
-            .json({ message: "Access denied - Student not assigned to you" });
-        }
-      }
+    const lead = await findLeadForDocument(req, document);
+    if (!(await canReviewDocument(req, document, lead))) {
+      return res.status(404).json({ message: "Document not found" });
     }
 
-    // ✅ Update document status
     await rawDb.query(
       `UPDATE student_documents 
        SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = NOW(), updated_at = NOW() 
@@ -528,7 +542,7 @@ const docValueId = configRows[0].id;
 
     // ✅ Determine status: if admin/counsellor AND is_received is true → verified
     let status = 'pending';
-    const isAdminOrCounsellor = ["admin", "counsellor", "processing_officer"].includes(userRole);
+    const isAdminOrCounsellor = ["admin", "super_admin", "counsellor", "processing_officer"].includes(userRole);
     
     if (isAdminOrCounsellor && is_received === 'true') {
       status = 'verified';

@@ -272,12 +272,12 @@ export const updateStudentProfile = async (req, res) => {
       // Check if email already exists
       const normalizedEmail = String(email).trim().toLowerCase();
       const [existingEmail] = await rawDb.query(
-        `SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? AND business_id = ? AND user_id != ? AND is_deleted = 0`,
-        [normalizedEmail, student.business_id, userId]
+        `SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? AND user_id != ? AND is_deleted = 0`,
+        [normalizedEmail, userId]
       );
       const [existingUserEmail] = await rawDb.query(
-        `SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND business_id = ? AND id <> ? AND is_deleted = 0`,
-        [normalizedEmail, student.business_id, userId]
+        `SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND id <> ?`,
+        [normalizedEmail, userId]
       );
       if (existingEmail.length || existingUserEmail.length) {
         return res.status(409).json({
@@ -293,12 +293,12 @@ export const updateStudentProfile = async (req, res) => {
       // Check if phone already exists
       const normalizedPhone = String(phone).trim();
       const [existingPhone] = await rawDb.query(
-        `SELECT id FROM leads WHERE phone = ? AND business_id = ? AND user_id != ? AND is_deleted = 0`,
-        [normalizedPhone, student.business_id, userId]
+        `SELECT id FROM leads WHERE REGEXP_REPLACE(phone, '[^0-9]', '') = ? AND user_id != ? AND is_deleted = 0`,
+        [normalizedPhone.replace(/\D/g, ""), userId]
       );
       const [existingUserPhone] = await rawDb.query(
-        `SELECT id FROM users WHERE identity_phone = ? AND business_id = ? AND id <> ? AND is_deleted = 0`,
-        [normalizedPhone, student.business_id, userId]
+        `SELECT id FROM users WHERE identity_phone = ? AND id <> ?`,
+        [normalizedPhone.replace(/\D/g, ""), userId]
       );
       if (existingPhone.length || existingUserPhone.length) {
         return res.status(409).json({
@@ -357,7 +357,7 @@ export const updateStudentProfile = async (req, res) => {
       const userUpdates = [];
       const userParams = [];
       if (email !== undefined) { userUpdates.push("email = ?"); userParams.push(String(email).trim().toLowerCase()); }
-      if (phone !== undefined) { userUpdates.push("identity_phone = ?"); userParams.push(String(phone).trim() || null); }
+      if (phone !== undefined) { userUpdates.push("identity_phone = ?"); userParams.push(String(phone).replace(/\D/g, "") || null); }
       if (userUpdates.length) await rawDb.query(`UPDATE users SET ${userUpdates.join(", ")} WHERE id = ? AND business_id = ? AND is_deleted = 0`, [...userParams, userId, student.business_id]);
     }
 

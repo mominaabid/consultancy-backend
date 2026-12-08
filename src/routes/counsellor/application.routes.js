@@ -21,10 +21,10 @@ const router = express.Router();
 router.use(auth);
 
 router.use((req, res, next) => {
-  if (!["counsellor", "admin", "super_admin"].includes(req.user.role)) {
+  if (!["counsellor", "processing_officer", "admin", "super_admin"].includes(req.user.role)) {
     return res
       .status(403)
-      .json({ message: "Access denied. Counsellor or admin only." });
+      .json({ message: "Access denied." });
   }
   next();
 });

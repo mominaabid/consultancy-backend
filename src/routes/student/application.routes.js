@@ -12,9 +12,15 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    const allowed = new Set(["application/pdf", "image/jpeg", "image/png"]);
+    const allowed = new Set([
+      "application/pdf",
+      "application/msword",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "image/jpeg",
+      "image/png",
+    ]);
     const accepted = allowed.has(file.mimetype);
-    cb(accepted ? null : new Error("Only PDF, JPG, and PNG files are supported."), accepted);
+    cb(accepted ? null : new Error("Only PDF, DOC, DOCX, JPG, and PNG files are supported."), accepted);
   },
 });
 

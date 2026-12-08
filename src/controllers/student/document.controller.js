@@ -10,7 +10,6 @@ import { notifyDocumentUploaded } from "../../services/documentNotification.serv
 const ALLOWED_MIMES = [
   "image/jpeg",
   "image/png",
-  "image/webp",
   "application/pdf",
   "application/msword",
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -18,9 +17,13 @@ const ALLOWED_MIMES = [
 const MAX_SIZE = 5 * 1024 * 1024;
 
 async function getLeadForUser(userId, userEmail, businessId) {
+  const normalizedBusinessId = Number(businessId);
+  if (!Number.isSafeInteger(normalizedBusinessId) || normalizedBusinessId < 1) {
+    throw new Error("A valid business context is required to look up student documents.");
+  }
   const [leadRows] = await rawDb.query(
     "SELECT * FROM leads WHERE (user_id = ? OR LOWER(TRIM(email)) = LOWER(TRIM(?))) AND business_id = ? AND is_deleted = 0 LIMIT 1",
-    [userId, userEmail, Number(businessId)],
+    [userId, userEmail, normalizedBusinessId],
   );
   return leadRows?.[0] || null;
 }
@@ -714,9 +717,14 @@ export async function getMyDocuments(req, res) {
   try {
     const userId = req.user.id;
     const userEmail = req.user.email;
+    const businessId = Number(req.user.businessId);
     const { application_id } = req.query;
 
-    const lead = await getLeadForUser(userId, userEmail);
+    if (!Number.isSafeInteger(businessId) || businessId < 1) {
+      return res.status(403).json({ success: false, message: "Your account is not assigned to an active business." });
+    }
+
+    const lead = await getLeadForUser(userId, userEmail, businessId);
     if (!lead && application_id) {
       return res.status(404).json({ success: false, message: "Student profile not found" });
     }

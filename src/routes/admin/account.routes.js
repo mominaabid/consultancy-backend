@@ -30,7 +30,7 @@ const adminOnly = (req, res, next) => {
 
 router.get("/applications", getApplicationsForAccounts);
 
-router.post("/transactions", adminOnly, createTransaction);
+router.post("/transactions", createTransaction);
 
 router.post("/debit", adminOnly, createDebitTransaction);
 
@@ -44,7 +44,7 @@ router.get("/all-transactions", getAllTransactions);
 
 // Lead-based payments (before an Application exists — Counseling phase onward)
 router.get("/leads", getLeadsForAccounts);
-router.post("/lead-transactions", adminOnly, createLeadTransaction);
+router.post("/lead-transactions", createLeadTransaction);
 router.post("/lead-debit", adminOnly, createLeadDebitTransaction);
 router.get("/transactions/lead/:leadId", getTransactionsByLead);
 

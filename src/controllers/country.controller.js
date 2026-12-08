@@ -8,7 +8,7 @@ const countryScope = (req, alias = "") => req.user?.businessId == null
 // ✅ Get all countries (exclude soft deleted)
 export async function getCountries(req, res) {
     try {
-        const isAdmin = req.user?.role === 'admin';
+        const isAdmin = req.user?.role === 'admin' || req.user?.role === 'super_admin';
         const scope = countryScope(req, "c");
         let query = `SELECT c.id, c.name, c.code, c.is_active, c.is_deleted, c.user_id, c.business_id, c.created_at, c.updated_at FROM countries c WHERE c.is_deleted = 0 AND ${scope.sql}`;
         if (!isAdmin) {

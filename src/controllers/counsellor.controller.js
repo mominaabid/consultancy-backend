@@ -22,6 +22,7 @@ export async function createCounsellor(req, res) {
     const businessId = Number(req.user.businessId);
     const normalizedEmail = String(email || "").trim().toLowerCase();
     const normalizedPhone = String(phone || "").trim();
+    const normalizedIdentityPhone = normalizedPhone.replace(/\D/g, "") || null;
     const normalizedCnic = String(cnic || "").replace(/\D/g, "") || null;
 
     if (!emailRegex.test(email)) {
@@ -67,11 +68,7 @@ export async function createCounsellor(req, res) {
 
     // Check duplicate email in users
     const existingUser = await User.findOne({
-      where: {
-        email: normalizedEmail,
-        business_id: businessId,
-        is_deleted: false,
-      },
+      where: { email: normalizedEmail, is_deleted: false },
     });
 
     if (existingUser) {
@@ -81,16 +78,16 @@ export async function createCounsellor(req, res) {
       });
     }
 
-    const duplicateIdentity = normalizedPhone ? await User.findOne({ where: { business_id: businessId, identity_phone: normalizedPhone, is_deleted: 0 } }) : null;
-    if (duplicateIdentity) return res.status(409).json({ success: false, field: "phone", message: "This phone number is already used in this business." });
-    const duplicateCnic = normalizedCnic ? await User.findOne({ where: { business_id: businessId, identity_cnic: normalizedCnic, is_deleted: 0 } }) : null;
-    if (duplicateCnic) return res.status(409).json({ success: false, field: "cnic", message: "This CNIC is already used in this business." });
+    const duplicateIdentity = normalizedPhone ? await User.findOne({ where: { identity_phone: normalizedIdentityPhone, is_deleted: 0 } }) : null;
+    if (duplicateIdentity) return res.status(409).json({ success: false, field: "phone", message: "This phone number is already used in this tenant." });
+    const duplicateCnic = normalizedCnic ? await User.findOne({ where: { identity_cnic: normalizedCnic, is_deleted: 0 } }) : null;
+    if (duplicateCnic) return res.status(409).json({ success: false, field: "cnic", message: "This CNIC is already used in this tenant." });
 
     // Create user (INACTIVE initially)
     const user = await User.create({
       name,
       email: normalizedEmail,
-      identity_phone: normalizedPhone || null,
+      identity_phone: normalizedIdentityPhone,
       identity_cnic: normalizedCnic,
       role: "counsellor",
       business_id: businessId,
@@ -161,7 +158,7 @@ export async function createCounsellor(req, res) {
     await sendCounsellorPasswordSetupEmail({
       name,
       email,
-      username: user.username,
+      companyName: req.tenant.name,
       companyCode: req.tenant.code,
       setupLink,
     });
@@ -181,7 +178,7 @@ export async function createCounsellor(req, res) {
     return res.status(201).json({
       success: true,
       message: "Counsellor created successfully. Setup email sent.",
-      data: { ...counsellor, username: user.username },
+      data: counsellor,
     });
   } catch (error) {
     console.error("❌ Create counsellor error:", error);
@@ -212,7 +209,6 @@ export async function getAllCounsellors(req, res) {
         c.profile_image,
         u.id as user_id,
         u.email as user_email,
-        u.username,
         u.is_active
       FROM counsellors c
       LEFT JOIN users u ON c.user_id = u.id
@@ -246,7 +242,6 @@ export async function getAllCounsellors(req, res) {
         profile_image: c.profile_image || null,
         user_id: c.user_id,
         user_email: c.user_email,
-        username: c.username,
         is_active: c.is_active || 0
       }));
 
@@ -287,7 +282,6 @@ export async function getCounsellorById(req, res) {
         c.profile_image,
         u.id as user_id,
         u.email as user_email,
-        u.username,
         u.is_active
        FROM counsellors c
        LEFT JOIN users u ON c.user_id = u.id
@@ -394,18 +388,18 @@ export async function updateCounsellor(req, res) {
 
     const normalizedUpdateEmail = req.body.email ? String(req.body.email).trim().toLowerCase() : null;
     if (normalizedUpdateEmail) {
-      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND LOWER(TRIM(email)) = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [counsellor.business_id, normalizedUpdateEmail, counsellor.user_id]);
-      if (rows.length) return res.status(409).json({ success: false, field: "email", message: "This email is already used in this business." });
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND id <> ? LIMIT 1", [normalizedUpdateEmail, counsellor.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "email", message: "This email is already used in this tenant." });
     }
-    const updatePhone = req.body.phone === undefined ? null : String(req.body.phone).trim();
+    const updatePhone = req.body.phone === undefined ? null : String(req.body.phone).replace(/\D/g, "");
     if (updatePhone) {
-      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND identity_phone = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [counsellor.business_id, updatePhone, counsellor.user_id]);
-      if (rows.length) return res.status(409).json({ success: false, field: "phone", message: "This phone number is already used in this business." });
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE identity_phone = ? AND id <> ? LIMIT 1", [updatePhone, counsellor.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "phone", message: "This phone number is already used in this tenant." });
     }
     const updateCnic = req.body.cnic === undefined ? null : String(req.body.cnic).replace(/\D/g, "");
     if (updateCnic) {
-      const [rows] = await rawDb.query("SELECT id FROM users WHERE business_id = ? AND identity_cnic = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [counsellor.business_id, updateCnic, counsellor.user_id]);
-      if (rows.length) return res.status(409).json({ success: false, field: "cnic", message: "This CNIC is already used in this business." });
+      const [rows] = await rawDb.query("SELECT id FROM users WHERE identity_cnic = ? AND id <> ? LIMIT 1", [updateCnic, counsellor.user_id]);
+      if (rows.length) return res.status(409).json({ success: false, field: "cnic", message: "This CNIC is already used in this tenant." });
     }
 
     const oldEmail = counsellor.email;
@@ -433,7 +427,7 @@ export async function updateCounsellor(req, res) {
     const updateUserData = {
       name: req.body.name || counsellor.name,
       email: req.body.email ? String(req.body.email).trim().toLowerCase() : counsellor.email,
-      identity_phone: req.body.phone !== undefined ? String(req.body.phone).trim() || null : undefined,
+      identity_phone: req.body.phone !== undefined ? String(req.body.phone).replace(/\D/g, "") || null : undefined,
       identity_cnic: req.body.cnic !== undefined ? String(req.body.cnic).replace(/\D/g, "") || null : undefined,
     };
     

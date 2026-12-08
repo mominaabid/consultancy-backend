@@ -7,6 +7,7 @@ import { normalizeEmail, validateVaultFile, parseBundlePageRange, matchesDocumen
 import { businessScope } from "../utils/businessScope.js";
 
 const normalizedStatus = (status) => ({ pending: "in_review", review: "in_review" }[String(status || "").toLowerCase()] || String(status || "uploaded").toLowerCase());
+const documentLeadExpression = "COALESCE(d.student_id, (SELECT linked_app.lead_id FROM applications linked_app WHERE linked_app.id = d.application_id AND linked_app.is_deleted = 0 AND linked_app.lead_id IS NOT NULL LIMIT 1), (SELECT linked_app.lead_id FROM application_document_links linked_doc JOIN applications linked_app ON linked_app.id = linked_doc.application_id WHERE linked_doc.document_id = d.id AND linked_app.is_deleted = 0 AND linked_app.lead_id IS NOT NULL ORDER BY linked_app.id LIMIT 1))";
 
 async function getLead(req, email) {
   const scope = businessScope(req, "l");
@@ -26,7 +27,8 @@ async function getApplication(req, applicationId) {
     `SELECT a.id, a.user_id, a.lead_id, LOWER(TRIM(COALESCE(l.email, u.email))) AS student_email
      FROM applications a LEFT JOIN leads l ON l.id = a.lead_id
      LEFT JOIN users u ON u.id = COALESCE(a.user_id, l.user_id)
-     WHERE a.id = ? AND a.is_deleted = 0 AND ${scope.sql} LIMIT 1`, [applicationId, ...scope.params],
+     WHERE a.id = ? AND a.is_deleted = 0 AND ${scope.sql} LIMIT 1`,
+    [applicationId, ...scope.params],
   );
   return rows?.[0] || null;
 }
@@ -143,8 +145,7 @@ export async function listVaultDocuments(req, res) {
     if (!target) return;
     const leadId = Number(target.lead?.id || 0);
     const leadUserId = Number(target.lead?.user_id || 0);
-    const [rows] = await rawDb.query(
-      `SELECT d.id, d.student_email, d.student_id, d.doc_value AS document_type_id, cv.name AS document_type,
+    const [rows] = await rawDb.query(`SELECT d.id, d.student_email, d.student_id, d.doc_value AS document_type_id, cv.name AS document_type,
         d.file_path AS storage_path, d.file_path, d.original_file_name, d.mime_type, d.size_bytes, d.status, d.notes,
       d.is_received, d.is_collective, d.collective_doc_ids, d.status_history,
         d.rejection_reason, d.uploaded_by_id AS uploaded_by, COALESCE(d.uploaded_by_role,d.uploaded_by) AS uploaded_by_role,
@@ -337,7 +338,8 @@ export async function listAvailableApplicationDocuments(req, res) {
         AND NOT EXISTS (SELECT 1 FROM application_document_links x WHERE x.application_id=? AND x.document_id=d.id)
         AND (d.application_id IS NULL OR d.application_id<>?)
        AND ${businessScope(req, "d").sql}
-       ORDER BY d.created_at DESC`, [target.email, target.application.id, target.application.id, ...businessScope(req, "d").params],
+       ORDER BY d.created_at DESC`,
+      [target.email, target.application.id, target.application.id, ...businessScope(req, "d").params],
     );
     const [checklist] = await rawDb.query("SELECT name FROM config_values WHERE type='document_type' AND is_deleted=0");
     const required = checklist.map((row) => row.name);

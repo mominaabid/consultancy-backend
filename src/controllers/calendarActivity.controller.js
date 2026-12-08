@@ -49,7 +49,7 @@ export async function updateCalendarActivityCompletion(req, res) {
     );
     const [rows] = await rawDb.query(
       `SELECT id, title, DATE_FORMAT(activity_date, '%Y-%m-%d') AS activity_date, is_completed FROM calendar_activities WHERE id = ?${scope}${creatorScope} LIMIT 1`,
-      [id, ...(isGlobalAdmin ? [] : [req.user.businessId]), ...(creatorScope ? [req.user.id] : [])],
+      params,
     );
     return res.json({ success: true, activity: rows[0] });
   } catch (error) {

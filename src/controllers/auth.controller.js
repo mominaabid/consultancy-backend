@@ -22,14 +22,17 @@ const passwordResetSecret = (user) => createHmac("sha256", process.env.JWT_SECRE
     .digest("hex");
 
 export async function requestPasswordReset(req, res) {
-    const genericMessage = "If an account exists for that username, a password reset link will be sent to its registered email.";
+    const genericMessage = "If an account exists for that email, a password reset link will be sent.";
     try {
-        const username = String(req.body?.username || "").trim().toUpperCase();
-        if (!/^[A-Z0-9._-]{3,64}$/.test(username)) {
-            return res.status(400).json({ success: false, message: "Enter a valid username." });
+        const email = String(req.body?.email || "").trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            return res.status(400).json({ success: false, message: "Enter a valid email address." });
         }
 
-        const user = await db.User.findOne({ where: { username } });
+        const user = await db.User.findOne({
+            where: { email },
+            attributes: "id, name, email, password_hash, business_id",
+        });
         if (user?.email && user.password_hash && user.password_hash !== "PENDING_SETUP") {
             const token = jwt.sign(
             { id: user.id, email: user.email, purpose: "password_reset", businessId: user.business_id == null ? null : Number(user.business_id), tenantId: req.tenant.id, companyCode: req.tenant.code },
@@ -37,7 +40,7 @@ export async function requestPasswordReset(req, res) {
                 { expiresIn: "20m" }
             );
             const frontendUrl = (process.env.FRONTEND_URL || "http://localhost:5173").replace(/\/$/, "");
-            await sendPasswordResetEmail({ name: user.name, email: user.email, businessId: user.business_id, resetLink: `${frontendUrl}/reset-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${encodeURIComponent(token)}` });
+            await sendPasswordResetEmail({ name: user.name, email: user.email, companyName: req.tenant.name, businessId: user.business_id, resetLink: `${frontendUrl}/reset-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${encodeURIComponent(token)}` });
             return res.json({ success: true, message: "Password reset email sent successfully." });
         }
 
@@ -60,7 +63,7 @@ export async function verifyPasswordResetToken(req, res) {
         if (!user || user.email !== decoded.email || !user.password_hash || user.password_hash === "PENDING_SETUP") throw new Error("Invalid reset token");
         assertUserBusiness(decoded, user);
         jwt.verify(token, passwordResetSecret(user));
-        return res.json({ success: true, valid: true, user: { name: user.name, username: user.username } });
+        return res.json({ success: true, valid: true, user: { name: user.name } });
     } catch {
         return res.status(400).json({ success: false, valid: false, message: "This password reset link is invalid, expired, or already used." });
     }
@@ -102,7 +105,6 @@ const generateToken = (user, tenant) => {
             id: user.id, 
             userId: user.id,
             email: user.email, 
-            username: user.username,
             role: user.role,
             name: user.name,
             businessId: user.business_id == null ? null : Number(user.business_id),
@@ -117,12 +119,12 @@ const generateToken = (user, tenant) => {
 async function tenantLogin(req, res) {
     let tenantDatabase = null;
     try {
-        const { username, password, companyCode } = req.body || {};
+        const { email, password, companyCode } = req.body || {};
 
-        if (!companyCode || !username || !password) {
+        if (!companyCode || !email || !password) {
             return res.status(400).json({
                 success: false,
-                message: "Company code, username, and password are required."
+                message: "Company code, email, and password are required."
             });
         }
 
@@ -133,10 +135,12 @@ async function tenantLogin(req, res) {
         const tenant = { id: Number(company.id), name: company.name, code: company.code, db: await getTenantPool(company) };
 
         return await runWithTenant(tenant, async () => {
-        const normalizedUsername = String(username).trim().toUpperCase();
-        // Username locates exactly one tenant-local account. The persisted
-        // record supplies the role and business assignment used for the token.
-        const user = await db.User.findOne({ where: { username: normalizedUsername } });
+        const normalizedEmail = String(email).trim().toLowerCase();
+        // Email uniquely locates an account within this tenant database.
+        const user = await db.User.findOne({
+            where: { email: normalizedEmail },
+            attributes: "id, name, email, password_hash, role, business_id, is_active",
+        });
 
         if (!user) {
             return res.status(401).json({
@@ -176,7 +180,6 @@ async function tenantLogin(req, res) {
                     id: user.id,
                     name: user.name,
                     email: user.email,
-                    username: user.username,
                     role: user.role,
                     businessId: user.business_id == null ? null : Number(user.business_id),
                     is_active: user.is_active
@@ -204,13 +207,6 @@ async function tenantLogin(req, res) {
                     : `This company database is missing the ${tableName} table. Initialize the tenant schema before signing in.`;
             return res.status(503).json({ success: false, code: "TENANT_SCHEMA_INCOMPLETE", message });
         }
-        if (error?.code === "ER_BAD_FIELD_ERROR" && /username/i.test(String(error.sqlMessage || error.message || ""))) {
-            return res.status(503).json({
-                success: false,
-                code: "TENANT_USERNAME_MIGRATION_REQUIRED",
-                message: "This company database has not completed the username login migration. Run the business username schema migration and backfill for this tenant, then try again.",
-            });
-        }
         res.status(500).json({
             success: false,
             message: "Unable to sign in right now. Please try again."
@@ -224,7 +220,7 @@ export async function getMe(req, res) {
     try {
         const userId = req.user.id;
         
-        const user = await db.User.findByPk(userId);
+        const user = await db.User.findOne({ where: { id: userId, email: req.user.email } });
 
         if (!user) {
             return res.status(404).json({
@@ -294,7 +290,7 @@ export async function changePassword(req, res) {
 
         await db.User.update(
             { password_hash: hashedPassword },
-            { where: { id: userId } }
+            { where: { id: userId, email: user.email } }
         );
 
         return res.status(200).json({
@@ -354,8 +350,8 @@ export async function verifySetupToken(req, res) {
                 id: user.id,
                 name: user.name,
                 email: user.email,
-                username: user.username,
-                role: user.role
+                role: user.role,
+                companyName: req.tenant.name,
             }
         });
 
@@ -464,8 +460,8 @@ export async function verifyCounsellorSetupToken(req, res) {
                 id: user.id,
                 name: user.name,
                 email: user.email,
-                username: user.username,
-                role: user.role
+                role: user.role,
+                companyName: req.tenant.name,
             }
         });
 
@@ -616,8 +612,8 @@ export async function verifyProcessingOfficerSetupToken(req, res) {
                 id: user.id,
                 name: user.name,
                 email: user.email,
-                username: user.username,
-                role: user.role
+                role: user.role,
+                companyName: req.tenant.name,
             }
         });
 

@@ -18,18 +18,20 @@ import { requireModule } from "../../controllers/admin/accessControl.controller.
 
 const router = Router();
 
-router.use(auth, role("admin", "processing_officer"), requireModule("applications"));
+router.use(auth, role("admin", "processing_officer"));
 
-router.get("/applications", getOfficerApplications);
-router.get("/applications/student/:studentId", getStudentApplications);
-router.put("/applications/:applicationId/status", updateApplicationStatusAsCounsellor);
-router.get("/applications/stats", getApplicationStats);
-router.get("/leads/:leadId/education", getLeadEducation);
-router.post("/applications", createApplication);
-router.put("/applications/:id/submit", submitApplication);
-router.put("/applications/:id", updateApplication);
-router.delete("/applications/:id", deleteApplication);
-router.get("/applications/:id/logs", getApplicationLogs);
-router.post("/applications/:id/notes", addApplicationNote);
+const requireApplications = requireModule("applications");
+
+router.get("/applications", requireApplications, getOfficerApplications);
+router.get("/applications/student/:studentId", requireApplications, getStudentApplications);
+router.put("/applications/:applicationId/status", requireApplications, updateApplicationStatusAsCounsellor);
+router.get("/applications/stats", requireApplications, getApplicationStats);
+router.get("/leads/:leadId/education", requireApplications, getLeadEducation);
+router.post("/applications", requireApplications, createApplication);
+router.put("/applications/:id/submit", requireApplications, submitApplication);
+router.put("/applications/:id", requireApplications, updateApplication);
+router.delete("/applications/:id", requireApplications, deleteApplication);
+router.get("/applications/:id/logs", requireApplications, getApplicationLogs);
+router.post("/applications/:id/notes", requireApplications, addApplicationNote);
 
 export default router;

@@ -17,7 +17,6 @@ export const getAdminProfile = async (req, res) => {
       `SELECT 
         id, 
         name,
-        username,
         email, 
         role, 
         is_active, 
@@ -49,7 +48,6 @@ export const getAdminProfile = async (req, res) => {
     const response = {
       id: admin.id,
       name: admin.name,
-      username: admin.username,
       email: admin.email,
       role: admin.role,
       is_active: admin.is_active === 1,

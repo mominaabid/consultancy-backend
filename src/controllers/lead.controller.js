@@ -15,9 +15,21 @@ import sseManager from "../utils/sseManager.js";
 import { storeNotification } from "../utils/notificationHelper.js";
 import { assertStudentEmailAvailable, findOrCreateStudentAccount } from "../services/studentAccount.service.js";
 import { businessScope, businessScopedWhere } from "../utils/businessScope.js";
+import { getOrSyncConversation } from "./chat.controller.js";
 
 const { Lead, User, LeadEducation } = db;
-const findLeadForUser = (req, id) => Lead.findOne({ where: businessScopedWhere(req, id) });
+const findLeadForUser = async (req, id) => {
+  const where = businessScopedWhere(req, id);
+  if (req.user?.role === "processing_officer") {
+    const [officers] = await rawDb.query(
+      "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+      [req.user.id],
+    );
+    if (!officers?.length) return null;
+    where.assigned_processing_officer_id = officers[0].id;
+  }
+  return Lead.findOne({ where });
+};
 
 const isTodayOrFutureDate = (value) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return false;
@@ -221,7 +233,7 @@ async function handleFirstCounselingEntry(lead, actor, tenant) {
       { expiresIn: "24h" },
     );
     const setupLink = `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(tenant.code)}&token=${token}`;
-    await sendPasswordSetupEmail({ name: lead.name, email: lead.email, username: student.username, companyCode: tenant.code, setupLink });
+    await sendPasswordSetupEmail({ name: lead.name, email: lead.email, companyName: tenant.name, companyCode: tenant.code, setupLink });
   }
 
   await Lead.update({ has_entered_counseling: true }, { where: { id: lead.id } });
@@ -241,13 +253,14 @@ async function handleFirstCounselingEntry(lead, actor, tenant) {
        WHERE c.id = ? AND (c.is_deleted = 0 OR c.is_deleted IS NULL) LIMIT 1`,
       [lead.counsellor_id],
     );
-    await rawDb.query(
-      `INSERT INTO chat_conversations
-        (student_id, counsellor_id, student_name, counsellor_name, student_account_created_at, last_message, last_message_at)
-       VALUES (?, ?, ?, ?, ?, '', COALESCE(?, CURRENT_TIMESTAMP))
-       ON DUPLICATE KEY UPDATE student_name = VALUES(student_name), counsellor_name = VALUES(counsellor_name)`,
-      [student.id, lead.counsellor_id, lead.name, counsellors[0]?.name || "Counsellor", student.created_at || null, student.created_at || null],
-    );
+    await getOrSyncConversation({
+      tenantId: tenant.id,
+      studentId: student.id,
+      counsellorId: lead.counsellor_id,
+      studentName: lead.name,
+      counsellorName: counsellors[0]?.name || "Counsellor",
+      studentCreatedAt: student.created_at || null,
+    });
   }
 }
 // src/controllers/lead.controller.js - Fixed createLead
@@ -303,35 +316,26 @@ export async function createLead(req, res) {
 
       if (data.status === "counseling") await assertStudentEmailAvailable(data.email, businessId);
 
-      const existingLead = await Lead.findOne({
-        where: {
-          email: data.email,
-          business_id: businessId,
-        },
-      });
+      const [existingLeadRows] = await rawDb.query("SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? LIMIT 1", [data.email]);
 
-      if (existingLead) {
-        return res.status(400).json({
-          message: "A lead with this email already exists.",
-        });
+      if (existingLeadRows.length) {
+        return res.status(400).json({ message: "A lead with this email already exists in this tenant." });
       }
+      const [existingUser] = await rawDb.query("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1", [data.email]);
+      if (existingUser.length) return res.status(400).json({ message: "This email is already used by an account in this tenant." });
     }
 
     if (data.phone) {
       data.phone = data.phone.trim();
 
-      const existingPhoneLead = await Lead.findOne({
-        where: {
-          phone: data.phone,
-          business_id: businessId,
-        },
-      });
+      const normalizedPhone = data.phone.replace(/\D/g, "");
+      const [existingPhoneLeadRows] = await rawDb.query("SELECT id FROM leads WHERE REGEXP_REPLACE(phone, '[^0-9]', '') = ? LIMIT 1", [normalizedPhone]);
 
-      if (existingPhoneLead) {
-        return res.status(400).json({
-          message: "A lead with this phone number already exists.",
-        });
+      if (existingPhoneLeadRows.length) {
+        return res.status(400).json({ message: "A lead with this phone number already exists in this tenant." });
       }
+      const [existingUserPhone] = await rawDb.query("SELECT id FROM users WHERE identity_phone = ? LIMIT 1", [normalizedPhone]);
+      if (existingUserPhone.length) return res.status(400).json({ message: "This phone number is already used by an account in this tenant." });
     }
 
     // Fix: Use english_test_id instead of english_proficiency_test
@@ -487,6 +491,15 @@ export async function getAllLeads(req, res) {
   try {
     const { page = 1, limit = 10, search, status, counsellor_id, source_id, start, end } = req.query;
     const offset = (page - 1) * limit;
+
+    let officerId = null;
+    if (req.user.role === "processing_officer") {
+      const [officers] = await rawDb.query(
+        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [req.user.id],
+      );
+      officerId = officers?.[0]?.id || null;
+    }
     
     // Student profile initialization historically created extra lead rows
     // with a NULL business_id. Keep the real business-owned student record in
@@ -505,26 +518,37 @@ export async function getAllLeads(req, res) {
         l.*, 
         u.name as counsellor_name,
         c.name as source_name,
-        GROUP_CONCAT(
-          JSON_OBJECT(
-            'id', le.id,
-            'degree_id', le.degree_id,
-            'degree', cv.name,
-            'year_awarded', le.year_awarded,
-            'grades_cgpa', le.grades_cgpa,
-            'board_university', le.board_university
-          )
-        ) as education
+        education.education
       FROM leads l
       LEFT JOIN counsellors cc ON l.counsellor_id = cc.id AND cc.is_deleted = 0
       LEFT JOIN users u ON cc.user_id = u.id AND u.is_deleted = 0
       LEFT JOIN config_values c ON l.source_id = c.id
-      LEFT JOIN lead_educations le ON l.id = le.lead_id
-      LEFT JOIN config_values cv ON le.degree_id = cv.id
+      LEFT JOIN (
+        SELECT
+          le.lead_id,
+          GROUP_CONCAT(
+            JSON_OBJECT(
+              'id', le.id,
+              'degree_id', le.degree_id,
+              'degree', cv.name,
+              'year_awarded', le.year_awarded,
+              'grades_cgpa', le.grades_cgpa,
+              'board_university', le.board_university
+            )
+          ) AS education
+        FROM lead_educations le
+        LEFT JOIN config_values cv ON le.degree_id = cv.id
+        GROUP BY le.lead_id
+      ) education ON education.lead_id = l.id
       WHERE l.is_deleted = 0 AND ${businessScope(req, "l").sql}
         ${duplicateStudentFilter}
     `;
     const params = businessScope(req, "l").params;
+
+    if (req.user.role === "processing_officer") {
+      sql += officerId ? " AND l.assigned_processing_officer_id = ?" : " AND 1 = 0";
+      if (officerId) params.push(officerId);
+    }
     
     if (search) {
       const searchResult = buildSearchConditions(search);
@@ -570,11 +594,14 @@ export async function getAllLeads(req, res) {
       }
     }
     
-    sql += ` GROUP BY l.id`;
-    
     const countScope = businessScope(req, "l");
     let countSql = `SELECT COUNT(*) as total FROM leads l WHERE l.is_deleted = 0 AND ${countScope.sql} ${duplicateStudentFilter}`;
     const countParams = [...countScope.params];
+
+    if (req.user.role === "processing_officer") {
+      countSql += officerId ? " AND l.assigned_processing_officer_id = ?" : " AND 1 = 0";
+      if (officerId) countParams.push(officerId);
+    }
     
     // ✅ FIX: Also fix the count query
     if (req.user.role === "counsellor") {
@@ -646,27 +673,6 @@ export async function getLeadById(req, res) {
 
     if (!lead || lead.is_deleted) {
       return res.status(404).json({ message: "Lead not found." });
-    }
-
-    if (req.user?.role === "processing_officer") {
-      const [officers] = await rawDb.query(
-        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
-        [req.user.id],
-      );
-      const officerId = officers?.[0]?.id;
-      let assignedToOfficer = Boolean(
-        officerId && Number(lead.assigned_processing_officer_id) === Number(officerId),
-      );
-      if (officerId && !assignedToOfficer) {
-        const [assignedApplications] = await rawDb.query(
-          "SELECT 1 FROM applications WHERE lead_id = ? AND processing_officer_id = ? AND is_deleted = 0 LIMIT 1",
-          [lead.id, officerId],
-        );
-        assignedToOfficer = assignedApplications.length > 0;
-      }
-      if (!assignedToOfficer) {
-        return res.status(403).json({ message: "This lead is not assigned to you." });
-      }
     }
 
     // Some pre-application leads have the contact email only on their linked
@@ -749,23 +755,16 @@ export async function updateLead(req, res) {
 
     let sanitizedBody = sanitizeLeadData(req.body);
     delete sanitizedBody.business_id;
+    if (req.user.role === "processing_officer") delete sanitizedBody.counsellor_id;
 
     if (sanitizedBody.email) {
       sanitizedBody.email = sanitizedBody.email.trim().toLowerCase();
 
       if (sanitizedBody.email !== lead.email?.trim().toLowerCase()) {
-        const existingLead = await Lead.findOne({
-          where: {
-            email: sanitizedBody.email,
-            business_id: Number(lead.business_id),
-          },
-        });
-
-        if (existingLead) {
-          return res.status(400).json({
-            message: "A lead with this email already exists.",
-          });
-        }
+        const [existingLeads] = await rawDb.query("SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? AND id <> ? LIMIT 1", [sanitizedBody.email, lead.id]);
+        if (existingLeads.length) return res.status(400).json({ message: "A lead with this email already exists in this tenant." });
+        const [existingUser] = await rawDb.query("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND (? IS NULL OR id <> ?) LIMIT 1", [sanitizedBody.email, lead.user_id ?? null, lead.user_id ?? null]);
+        if (existingUser.length) return res.status(400).json({ message: "This email is already used by an account in this tenant." });
       }
     }
 
@@ -778,18 +777,11 @@ export async function updateLead(req, res) {
       sanitizedBody.phone = sanitizedBody.phone.trim();
 
       if (sanitizedBody.phone !== lead.phone?.trim()) {
-        const existingPhoneLead = await Lead.findOne({
-          where: {
-            phone: sanitizedBody.phone,
-            ...businessScopedWhere(req, undefined),
-          },
-        });
-
-        if (existingPhoneLead) {
-          return res.status(400).json({
-            message: "A lead with this phone number already exists.",
-          });
-        }
+        const normalizedPhone = sanitizedBody.phone.replace(/\D/g, "");
+        const [existingPhoneLeads] = await rawDb.query("SELECT id FROM leads WHERE REGEXP_REPLACE(phone, '[^0-9]', '') = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [normalizedPhone, lead.id]);
+        if (existingPhoneLeads.length) return res.status(400).json({ message: "A lead with this phone number already exists in this tenant." });
+        const [existingUserPhone] = await rawDb.query("SELECT id FROM users WHERE identity_phone = ? AND (? IS NULL OR id <> ?) LIMIT 1", [normalizedPhone, lead.user_id ?? null, lead.user_id ?? null]);
+        if (existingUserPhone.length) return res.status(400).json({ message: "This phone number is already used by an account in this tenant." });
       }
     }
 
@@ -1151,7 +1143,8 @@ export async function getReadyLeadsForOfficer(req, res) {
     // a person can have multiple applications (e.g. to different
     // universities/courses), so having an existing one must not block
     // creating another for the same lead.
-    const query = `
+    const business = businessScope(req, "l");
+    let query = `
       SELECT l.id, l.user_id, l.name, l.email, l.phone, l.preferred_country, l.status,
              l.english_test_id, l.english_test_overall_score,
              ett.name AS english_test_name,

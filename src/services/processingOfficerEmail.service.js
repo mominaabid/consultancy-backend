@@ -28,7 +28,7 @@ function emailShell({ preheader = "", bodyHtml }) {
 export async function sendProcessingOfficerPasswordSetupEmail({
   name,
   email,
-  username,
+  companyName,
   companyCode,
   setupLink,
 }) {
@@ -42,7 +42,7 @@ export async function sendProcessingOfficerPasswordSetupEmail({
         preheader: `Your Qubix processing officer account is ready, ${name}. Set your password to get started.`,
         bodyHtml: `
           <h2 style="margin:0 0 16px;color:#111827;font-size:19px;">Welcome, ${name} 👋</h2>
-          ${loginCredentialsEmailHtml({ username, companyCode })}
+          ${loginCredentialsEmailHtml({ name, email, companyCode, companyName })}
           <p style="margin:0 0 16px;">
             A QUBIX processing officer account has been created for you. As a processing
             officer, you'll be assigned applications to take through the admissions pipeline —

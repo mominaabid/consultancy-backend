@@ -4,7 +4,7 @@ import rawDb from "../../config/db.js";
 // A role/module pair with no row in the DB defaults to enabled.
 const ROLE_MODULES = {
   counsellor: ["dashboard", "leads", "applications", "accounts", "chats"],
-  processing_officer: ["dashboard", "applications"],
+  processing_officer: ["dashboard", "leads", "applications"],
 };
 
 // Business admins always manage their own business. A global Super Admin may
@@ -142,4 +142,3 @@ export function requireModule(moduleKey) {
     }
   };
 }
-

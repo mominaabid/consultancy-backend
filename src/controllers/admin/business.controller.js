@@ -2,7 +2,6 @@ import { randomBytes, createHash } from "node:crypto";
 import bcrypt from "bcryptjs";
 import db from "../../config/db.js";
 import { sendBusinessAdminInvitationEmail } from "../../services/email.service.js";
-import { insertUserWithUsername, moveUserToBusiness, validateBusinessAbbreviation } from "../../services/businessUsername.service.js";
 
 const invitationHash = (token) => createHash("sha256").update(token).digest("hex");
 const isSuperAdmin = (req) => req.user?.role === "super_admin";
@@ -21,15 +20,18 @@ function makeBusinessCode(name) {
 async function issueInvitation({ connection, user, business, tenant, frontendUrl }) {
   const rawToken = randomBytes(32).toString("base64url");
   const tokenHash = invitationHash(rawToken);
+  // Resend queries return a user row with business_id, while create flows pass
+  // a business row with id. Prefer the explicit business_id when present.
+  const businessId = business.business_id ?? business.id;
   await connection.execute(
     `INSERT INTO business_admin_invitations (user_id, business_id, token_hash, expires_at, created_by)
      VALUES (?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 24 HOUR), ?)
      ON DUPLICATE KEY UPDATE business_id = VALUES(business_id), token_hash = VALUES(token_hash),
        expires_at = VALUES(expires_at), used_at = NULL, created_by = VALUES(created_by), created_at = UTC_TIMESTAMP()`,
-    [user.id, business.id, tokenHash, user.invited_by],
+    [user.id, businessId, tokenHash, user.invited_by],
   );
   const setupLink = `${frontendUrl.replace(/\/$/, "")}/business-admin/setup-password?companyCode=${encodeURIComponent(tenant.code)}&token=${encodeURIComponent(rawToken)}`;
-  await sendBusinessAdminInvitationEmail({ name: user.name, email: user.email, username: user.username, companyCode: tenant.code, businessId: business.id, businessName: business.business_name, setupLink });
+  await sendBusinessAdminInvitationEmail({ name: user.name, email: user.email, companyName: tenant.name, companyCode: tenant.code, businessId: business.id, businessName: business.business_name, setupLink });
 }
 
 export async function listBusinesses(req, res) {
@@ -52,7 +54,7 @@ export async function listBusinesses(req, res) {
         (SELECT au.id FROM users au WHERE au.business_id = b.id AND au.role = 'admin' AND au.is_deleted = 0 ORDER BY au.id LIMIT 1) AS admin_id,
         (SELECT au.name FROM users au WHERE au.business_id = b.id AND au.role = 'admin' AND au.is_deleted = 0 ORDER BY au.id LIMIT 1) AS admin_name,
         (SELECT au.email FROM users au WHERE au.business_id = b.id AND au.role = 'admin' AND au.is_deleted = 0 ORDER BY au.id LIMIT 1) AS admin_email,
-        (SELECT au.username FROM users au WHERE au.business_id = b.id AND au.role = 'admin' AND au.is_deleted = 0 ORDER BY au.id LIMIT 1) AS admin_username,
+        (SELECT au.identity_phone FROM users au WHERE au.business_id = b.id AND au.role = 'admin' AND au.is_deleted = 0 ORDER BY au.id LIMIT 1) AS admin_phone,
         (SELECT COUNT(*) FROM users bu WHERE bu.business_id = b.id AND bu.is_deleted = 0) AS user_count
        FROM businesses b ${where} ORDER BY b.created_at DESC, b.id DESC LIMIT ${limit} OFFSET ${offset}`,
       params,
@@ -61,21 +63,18 @@ export async function listBusinesses(req, res) {
     res.json({ success: true, data: rows, pagination: { total, limit, offset } });
   } catch (error) {
     console.error("List businesses failed:", error);
-    res.status(500).json({ success: false, message: "Could not load businesses." });
+    res.status(500).json({ success: false, message: "Could not load branches." });
   }
 }
 
 export async function createBusiness(req, res) {
   if (!requireSuperAdmin(req, res)) return;
   const businessName = String(req.body?.businessName || "").trim();
-  let businessAbbreviation;
-  try { businessAbbreviation = validateBusinessAbbreviation(req.body?.businessAbbreviation); }
-  catch (error) { return res.status(error.status || 400).json({ success: false, message: error.message }); }
   const email = String(req.body?.email || "").trim().toLowerCase();
   const adminName = String(req.body?.adminName || "").trim();
   const adminEmail = String(req.body?.adminEmail || "").trim().toLowerCase();
   if (!businessName || !adminName || !/^\S+@\S+\.\S+$/.test(adminEmail)) {
-    return res.status(400).json({ success: false, message: "Business name, abbreviation, admin name, and valid admin email are required." });
+    return res.status(400).json({ success: false, message: "Branch name, administrator name, and valid administrator email are required." });
   }
   const connection = await db.getConnection();
   let business;
@@ -83,27 +82,28 @@ export async function createBusiness(req, res) {
   try {
     await connection.beginTransaction();
     const [duplicateBusinesses] = await connection.execute(
-      "SELECT id FROM businesses WHERE LOWER(business_name) = LOWER(?) OR business_abbreviation = ? OR (? <> '' AND LOWER(email) = LOWER(?)) LIMIT 1",
-      [businessName, businessAbbreviation, email, email],
+      "SELECT id FROM businesses WHERE LOWER(business_name) = LOWER(?) OR (? <> '' AND LOWER(email) = LOWER(?)) LIMIT 1",
+      [businessName, email, email],
     );
-    if (duplicateBusinesses.length) throw Object.assign(new Error("A business with this name, abbreviation, or email already exists."), { status: 409 });
+    if (duplicateBusinesses.length) throw Object.assign(new Error("A branch with this name or email already exists."), { status: 409 });
     const code = makeBusinessCode(businessName);
     const [result] = await connection.execute(
-      `INSERT INTO businesses (business_name, business_code, business_abbreviation, next_user_number, email, phone, address, logo, status, created_by)
-       VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
-      [businessName, code, businessAbbreviation, email || null, req.body.phone || null, req.body.address || null, req.body.logo || null, req.body.status === "inactive" ? "inactive" : "active", req.user.id],
+      `INSERT INTO businesses (business_name, business_code, email, phone, address, status, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [businessName, code, email || null, req.body.phone || null, req.body.address || null, req.body.status === "inactive" ? "inactive" : "active", req.user.id],
     );
-    business = { id: result.insertId, business_name: businessName, business_code: code, business_abbreviation: businessAbbreviation };
-    invitationUser = await insertUserWithUsername(connection, {
-      name: adminName, email: adminEmail, password_hash: "PENDING_SETUP", role: "admin",
-      is_active: 0, business_id: business.id, is_deleted: 0,
-    });
+    business = { id: result.insertId, business_name: businessName, business_code: code };
+    const [adminResult] = await connection.execute(
+      "INSERT INTO users (name, email, password_hash, role, is_active, business_id, is_deleted) VALUES (?, ?, 'PENDING_SETUP', 'admin', 0, ?, 0)",
+      [adminName, adminEmail, business.id],
+    );
+    invitationUser = { id: adminResult.insertId, name: adminName, email: adminEmail };
     invitationUser.invited_by = req.user.id;
     await connection.commit();
   } catch (error) {
     await connection.rollback().catch(() => {});
     if (error.status) return res.status(error.status).json({ success: false, message: error.message });
-    if (error.code === "ER_DUP_ENTRY" || Number(error.errno) === 1062) return res.status(409).json({ success: false, message: "That business abbreviation is already in use in this tenant." });
+    if (error.code === "ER_DUP_ENTRY" || Number(error.errno) === 1062) return res.status(409).json({ success: false, message: "A branch with this name or email already exists." });
     console.error("Create business failed:", error);
     return res.status(500).json({ success: false, message: "Could not create business." });
   } finally {
@@ -117,72 +117,39 @@ export async function createBusiness(req, res) {
   } catch (error) {
     console.error("Business invitation email failed:", error);
   }
-  return res.status(201).json({ success: true, data: { ...business, admin: { id: invitationUser.id, name: invitationUser.name, email: invitationUser.email, username: invitationUser.username }, invitationSent }, message: invitationSent ? "Business created and invitation sent." : "Business created; invitation email could not be sent. Use Resend invitation to retry." });
+  return res.status(201).json({ success: true, data: { ...business, admin: { id: invitationUser.id, name: invitationUser.name, email: invitationUser.email }, invitationSent }, message: invitationSent ? "Branch created and invitation sent." : "Branch created; invitation email could not be sent. Use Resend invitation to retry." });
 }
 
 export async function updateBusiness(req, res) {
   if (!requireSuperAdmin(req, res)) return;
   const { id } = req.params;
-  const { businessName, businessAbbreviation, email, phone, address, logo, status } = req.body || {};
+  const { businessName, email, phone, address, status } = req.body || {};
   if (status != null && !["active", "inactive"].includes(status)) return res.status(400).json({ success: false, message: "Status must be active or inactive." });
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();
-    const [[current]] = await connection.execute("SELECT id, business_abbreviation FROM businesses WHERE id = ? FOR UPDATE", [id]);
+    const [[current]] = await connection.execute("SELECT id FROM businesses WHERE id = ? FOR UPDATE", [id]);
     if (!current) {
       await connection.rollback();
       return res.status(404).json({ success: false, message: "Business not found." });
-    }
-    const existingAbbreviation = String(current.business_abbreviation || "").trim().toUpperCase();
-    let abbreviationToSet = null;
-    if (businessAbbreviation != null && String(businessAbbreviation).trim()) {
-      let requestedAbbreviation;
-      try { requestedAbbreviation = validateBusinessAbbreviation(businessAbbreviation); }
-      catch (error) {
-        await connection.rollback();
-        return res.status(error.status || 400).json({ success: false, message: error.message });
-      }
-      if (existingAbbreviation && requestedAbbreviation !== existingAbbreviation) {
-        await connection.rollback();
-        return res.status(409).json({ success: false, message: "Business abbreviations cannot be changed after they are set." });
-      }
-      if (!existingAbbreviation) {
-        const [[{ username_count: usernameCount }]] = await connection.execute(
-          "SELECT COUNT(*) AS username_count FROM users WHERE business_id = ? AND username IS NOT NULL AND TRIM(username) <> ''",
-          [id],
-        );
-        if (Number(usernameCount) > 0) {
-          await connection.rollback();
-          return res.status(409).json({ success: false, message: "This business already has usernames. Its abbreviation cannot be initialized safely." });
-        }
-        const [[duplicateAbbreviation]] = await connection.execute(
-          "SELECT id FROM businesses WHERE UPPER(TRIM(business_abbreviation)) = ? AND id <> ? LIMIT 1",
-          [requestedAbbreviation, id],
-        );
-        if (duplicateAbbreviation) {
-          await connection.rollback();
-          return res.status(409).json({ success: false, message: "That abbreviation is already used by another business in this tenant." });
-        }
-        abbreviationToSet = requestedAbbreviation;
-      }
     }
     if (businessName?.trim()) {
       const [[duplicate]] = await connection.execute("SELECT id FROM businesses WHERE LOWER(business_name) = LOWER(?) AND id <> ? LIMIT 1", [businessName.trim(), id]);
       if (duplicate) {
         await connection.rollback();
-        return res.status(409).json({ success: false, message: "A business with this name already exists." });
+        return res.status(409).json({ success: false, message: "A branch with this name already exists." });
       }
     }
     await connection.execute(
-      `UPDATE businesses SET business_name = COALESCE(?, business_name), business_abbreviation = COALESCE(?, business_abbreviation), email = COALESCE(?, email), phone = COALESCE(?, phone), address = COALESCE(?, address), logo = COALESCE(?, logo), status = COALESCE(?, status)
+      `UPDATE businesses SET business_name = COALESCE(?, business_name), email = COALESCE(?, email), phone = COALESCE(?, phone), address = COALESCE(?, address), status = COALESCE(?, status)
        WHERE id = ?`,
-      [businessName?.trim() || null, abbreviationToSet, email == null ? null : (email.trim() || null), phone == null ? null : (phone || null), address == null ? null : (address || null), logo == null ? null : (logo || null), status || null, id],
+      [businessName?.trim() || null, email == null ? null : (email.trim() || null), phone == null ? null : (phone || null), address == null ? null : (address || null), status || null, id],
     );
     await connection.commit();
-    res.json({ success: true, message: "Business updated." });
+    res.json({ success: true, message: "Branch updated." });
   } catch (error) {
     await connection.rollback().catch(() => {});
-    if (error.code === "ER_DUP_ENTRY" || Number(error.errno) === 1062) return res.status(409).json({ success: false, message: "That abbreviation is already used by another business in this tenant." });
+    if (error.code === "ER_DUP_ENTRY" || Number(error.errno) === 1062) return res.status(409).json({ success: false, message: "A branch with this name or email already exists." });
     console.error("Update business failed:", error);
     res.status(500).json({ success: false, message: "Could not update business." });
   } finally { connection.release(); }
@@ -192,7 +159,7 @@ export async function listBusinessUsers(req, res) {
   if (!requireSuperAdmin(req, res)) return;
   try {
     const [rows] = await db.execute(
-      "SELECT id, name, username, email, role, is_active, business_id, created_at FROM users WHERE business_id = ? AND is_deleted = 0 ORDER BY created_at DESC",
+      "SELECT id, name, email, role, is_active, business_id, created_at FROM users WHERE business_id = ? AND is_deleted = 0 ORDER BY created_at DESC",
       [req.params.id],
     );
     res.json({ success: true, data: rows });
@@ -205,9 +172,14 @@ export async function listBusinessUsers(req, res) {
 export async function listAssignableBusinessAdmins(req, res) {
   if (!requireSuperAdmin(req, res)) return;
   try {
+    const businessId = Number(req.query.businessId) || 0;
     const [rows] = await db.execute(
-      `SELECT id, name, email, role, business_id FROM users
-       WHERE role = 'admin' AND business_id IS NOT NULL AND is_deleted = 0 ORDER BY name, id`,
+      `SELECT u.id, u.name, u.email, u.identity_phone AS phone, u.role, u.business_id,
+              u.is_active, b.business_name AS assigned_business_name
+       FROM users u LEFT JOIN businesses b ON b.id = u.business_id
+       WHERE u.role = 'admin' AND u.is_deleted = 0 AND (u.business_id IS NULL OR u.business_id = ?)
+       ORDER BY u.business_id IS NULL, u.name, u.id`,
+      [businessId],
     );
     res.json({ success: true, data: rows });
   } catch (error) {
@@ -226,19 +198,123 @@ export async function assignBusinessAdmin(req, res) {
     const [[business]] = await connection.execute("SELECT id, business_name, status FROM businesses WHERE id = ? FOR UPDATE", [businessId]);
     if (!business) { await connection.rollback(); return res.status(404).json({ success: false, message: "Business not found." }); }
     if (business.status !== "active") { await connection.rollback(); return res.status(400).json({ success: false, message: "Activate the business before assigning an administrator." }); }
+    const [currentAdmins] = await connection.execute("SELECT id FROM users WHERE business_id = ? AND role = 'admin' AND is_deleted = 0 FOR UPDATE", [businessId]);
+    if (currentAdmins.some((admin) => Number(admin.id) !== userId)) {
+      await connection.rollback();
+      return res.status(409).json({ success: false, message: "Unassign the current administrator before assigning another." });
+    }
     const [[user]] = await connection.execute("SELECT id, name, email, role, business_id FROM users WHERE id = ? AND is_deleted = 0 FOR UPDATE", [userId]);
     if (!user || user.role !== "admin") { await connection.rollback(); return res.status(400).json({ success: false, message: "Select an existing Admin account." }); }
-    const username = Number(user.business_id) === businessId
-      ? user.username
-      : await moveUserToBusiness(connection, userId, businessId);
+    if (user.business_id != null && Number(user.business_id) !== businessId) {
+      await connection.rollback();
+      return res.status(409).json({ success: false, message: "This administrator is already assigned to another branch." });
+    }
+    await connection.execute("UPDATE users SET business_id = ? WHERE id = ?", [businessId, userId]);
     await connection.commit();
-    res.json({ success: true, username, message: `Admin assigned to business. Login username: ${username}` });
+    res.json({ success: true, message: `Admin assigned to branch ${business.business_name}. They can sign in using their email address.` });
   } catch (error) {
     await connection.rollback().catch(() => {});
     console.error("Assign admin failed:", error);
     if (error.status) return res.status(error.status).json({ success: false, message: error.message });
     res.status(500).json({ success: false, message: error.message || "Could not assign admin." });
   } finally { connection.release(); }
+}
+
+export async function createBranchAdmin(req, res) {
+  if (!requireSuperAdmin(req, res)) return;
+  const businessId = Number(req.params.id);
+  const name = String(req.body?.name || "").trim();
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  if (!name || !/^\S+@\S+\.\S+$/.test(email)) {
+    return res.status(400).json({ success: false, message: "Enter an administrator name and a valid email address." });
+  }
+
+  const connection = await db.getConnection();
+  let business;
+  let user;
+  try {
+    await connection.beginTransaction();
+    const [[branch]] = await connection.execute("SELECT id, business_name, status FROM businesses WHERE id = ? FOR UPDATE", [businessId]);
+    if (!branch) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: "Branch not found." });
+    }
+    if (branch.status !== "active") {
+      await connection.rollback();
+      return res.status(400).json({ success: false, message: "Activate the branch before adding an administrator." });
+    }
+    const [[assigned]] = await connection.execute("SELECT id FROM users WHERE business_id = ? AND role = 'admin' AND is_deleted = 0 LIMIT 1 FOR UPDATE", [businessId]);
+    if (assigned) {
+      await connection.rollback();
+      return res.status(409).json({ success: false, message: "Unassign the current administrator before adding another." });
+    }
+    const [[existing]] = await connection.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?) AND is_deleted = 0 LIMIT 1", [email]);
+    if (existing) {
+      await connection.rollback();
+      return res.status(409).json({ success: false, message: "This email already belongs to an account. Select that admin from the list instead." });
+    }
+    const [result] = await connection.execute(
+      "INSERT INTO users (name, email, password_hash, role, is_active, business_id, is_deleted) VALUES (?, ?, 'PENDING_SETUP', 'admin', 0, ?, 0)",
+      [name, email, businessId],
+    );
+    business = branch;
+    user = { id: result.insertId, name, email, invited_by: req.user.id };
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback().catch(() => {});
+    if (error.code === "ER_DUP_ENTRY" || Number(error.errno) === 1062) return res.status(409).json({ success: false, message: "This email already belongs to an account." });
+    console.error("Create branch admin failed:", error);
+    return res.status(500).json({ success: false, message: "Could not add the administrator." });
+  } finally {
+    connection.release();
+  }
+
+  let invitationSent = false;
+  try {
+    await issueInvitation({ connection: db, user, business, tenant: req.tenant, frontendUrl: process.env.FRONTEND_URL || "http://localhost:5173" });
+    invitationSent = true;
+  } catch (error) {
+    console.error("Branch admin invitation email failed:", error);
+  }
+  return res.status(201).json({
+    success: true,
+    data: { admin: { id: user.id, name: user.name, email: user.email }, invitationSent },
+    message: invitationSent ? "Administrator added and setup invitation sent." : "Administrator added, but the setup email could not be sent. Use Resend invitation to retry.",
+  });
+}
+
+export async function unassignBusinessAdmin(req, res) {
+  if (!requireSuperAdmin(req, res)) return;
+  const businessId = Number(req.params.id);
+  const userId = Number(req.body?.userId);
+  if (!Number.isInteger(userId) || userId < 1) return res.status(400).json({ success: false, message: "Select the administrator to unassign." });
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [[business]] = await connection.execute("SELECT id, business_name FROM businesses WHERE id = ? FOR UPDATE", [businessId]);
+    if (!business) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: "Branch not found." });
+    }
+    const [[admin]] = await connection.execute(
+      "SELECT id FROM users WHERE id = ? AND business_id = ? AND role = 'admin' AND is_deleted = 0 FOR UPDATE",
+      [userId, businessId],
+    );
+    if (!admin) {
+      await connection.rollback();
+      return res.status(404).json({ success: false, message: "This branch has no assigned administrator." });
+    }
+    await connection.execute("UPDATE users SET business_id = NULL WHERE id = ? AND business_id = ?", [userId, businessId]);
+    await connection.execute("DELETE FROM business_admin_invitations WHERE business_id = ? AND user_id = ?", [businessId, userId]);
+    await connection.commit();
+    return res.json({ success: true, message: `Administrator unassigned from ${business.business_name}. You can now assign another administrator.` });
+  } catch (error) {
+    await connection.rollback().catch(() => {});
+    console.error("Unassign admin failed:", error);
+    return res.status(500).json({ success: false, message: "Could not unassign the administrator." });
+  } finally {
+    connection.release();
+  }
 }
 
 export async function resendBusinessAdminInvitation(req, res) {
@@ -264,14 +340,14 @@ export async function verifyBusinessAdminInvitation(req, res) {
     const token = String(req.query.token || "");
     if (!token) return res.status(400).json({ success: false, valid: false, message: "Invitation token is required." });
     const [rows] = await db.execute(
-      `SELECT i.user_id, i.business_id, i.expires_at, i.used_at, u.name, u.email, u.username, b.business_name
+      `SELECT i.user_id, i.business_id, i.expires_at, i.used_at, u.name, u.email, b.business_name
        FROM business_admin_invitations i JOIN users u ON u.id = i.user_id JOIN businesses b ON b.id = i.business_id
        WHERE i.token_hash = ? AND i.expires_at > UTC_TIMESTAMP() AND i.used_at IS NULL AND b.status = 'active' AND u.role = 'admin' AND u.business_id = b.id AND u.password_hash = 'PENDING_SETUP' AND u.is_active = 0 LIMIT 1`,
       [invitationHash(token)],
     );
     if (!rows.length) return res.status(400).json({ success: false, valid: false, message: "Invitation is invalid or expired." });
-    const { name, email, username, business_name } = rows[0];
-    res.json({ success: true, valid: true, user: { name, email, username, businessName: business_name } });
+    const { name, email, business_name } = rows[0];
+    res.json({ success: true, valid: true, user: { name, email, businessName: business_name, companyName: req.tenant.name } });
   } catch (error) {
     console.error("Verify business invitation failed:", error);
     res.status(500).json({ success: false, valid: false, message: "Could not verify invitation." });
@@ -286,7 +362,7 @@ export async function completeBusinessAdminSetup(req, res) {
   try {
     await connection.beginTransaction();
     const [rows] = await connection.execute(
-      `SELECT i.user_id, u.username FROM business_admin_invitations i JOIN users u ON u.id = i.user_id JOIN businesses b ON b.id = i.business_id
+      `SELECT i.user_id FROM business_admin_invitations i JOIN users u ON u.id = i.user_id JOIN businesses b ON b.id = i.business_id
        WHERE i.token_hash = ? AND i.expires_at > UTC_TIMESTAMP() AND i.used_at IS NULL AND b.status = 'active' AND u.role = 'admin' AND u.business_id = b.id AND u.password_hash = 'PENDING_SETUP' AND u.is_active = 0 LIMIT 1 FOR UPDATE`,
       [invitationHash(token)],
     );
@@ -295,7 +371,7 @@ export async function completeBusinessAdminSetup(req, res) {
     await connection.execute("UPDATE users SET password_hash = ?, is_active = 1 WHERE id = ?", [passwordHash, rows[0].user_id]);
     await connection.execute("UPDATE business_admin_invitations SET used_at = UTC_TIMESTAMP() WHERE user_id = ? AND used_at IS NULL", [rows[0].user_id]);
     await connection.commit();
-    res.json({ success: true, username: rows[0].username, message: "Password set. You can now sign in with your username." });
+    res.json({ success: true, message: "Password set. You can now sign in with your email address." });
   } catch (error) {
     await connection.rollback().catch(() => {});
     console.error("Complete business admin setup failed:", error);
@@ -307,7 +383,8 @@ export async function currentBusinessContext(req, res) {
   try {
     if (isSuperAdmin(req)) {
       const [businesses] = await db.execute("SELECT id, business_name, business_code, status FROM businesses ORDER BY business_name");
-      return res.json({ success: true, data: { role: req.user.role, businessId: null, businesses } });
+      const business = businesses.find((item) => Number(item.id) === Number(req.user.businessId)) || null;
+      return res.json({ success: true, data: { role: req.user.role, businessId: req.user.businessId ?? null, business, businesses } });
     }
     if (req.user.role !== "admin" || !req.user.businessId) return res.status(403).json({ success: false, message: "Business context is unavailable." });
     const [[business]] = await db.execute("SELECT id, business_name, business_code, status FROM businesses WHERE id = ? AND status = 'active'", [req.user.businessId]);
@@ -329,20 +406,18 @@ export async function businessAdminOverview(req, res) {
     const [[applications]] = await db.execute("SELECT COUNT(*) AS total FROM applications WHERE business_id = ? AND is_deleted = 0", [business.id]);
     res.json({ success: true, data: { business, statistics: { users: users.total, leads: leads.total, applications: applications.total } } });
   } catch (error) {
-    console.error("Business admin overview failed:", error);
-    res.status(500).json({ success: false, message: "Could not load business dashboard." });
+    console.error("Branch admin overview failed:", error);
+    res.status(500).json({ success: false, message: "Could not load branch dashboard." });
   }
 }
 
 export async function selectBusinessContext(req, res) {
   if (!requireSuperAdmin(req, res)) return;
-  const businessId = req.body?.businessId == null || req.body?.businessId === "all" ? null : Number(req.body.businessId);
-  if (businessId !== null && (!Number.isInteger(businessId) || businessId < 1)) return res.status(400).json({ success: false, message: "Invalid business ID." });
+  const businessId = Number(req.body?.businessId);
+  if (!Number.isInteger(businessId) || businessId < 1) return res.status(400).json({ success: false, message: "Select a valid business." });
   try {
-    if (businessId !== null) {
-      const [[business]] = await db.execute("SELECT id FROM businesses WHERE id = ? AND status = 'active'", [businessId]);
-      if (!business) return res.status(404).json({ success: false, message: "Active business not found." });
-    }
+    const [[business]] = await db.execute("SELECT id FROM businesses WHERE id = ? AND status = 'active'", [businessId]);
+    if (!business) return res.status(404).json({ success: false, message: "Active business not found." });
     // Context is server-verified each request and retained client-side only as a filter hint.
     res.json({ success: true, data: { businessId } });
   } catch (error) {

@@ -28,6 +28,8 @@ const upload = multer({
   fileFilter: (req, file, cb) => {
     const allowedTypes = [
       "application/pdf",
+      "application/msword",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       "image/jpeg",
       "image/png",
     ];
@@ -36,7 +38,7 @@ const upload = multer({
     } else {
       cb(
         new Error(
-          "Invalid file type. Only PDF, JPG, and PNG are supported."
+          "Only PDF, DOC, DOCX, JPG, and PNG files are supported."
         ),
         false
       );

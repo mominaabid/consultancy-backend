@@ -35,30 +35,25 @@ export default async function auth(req, res, next) {
         if (Number(user.is_active) === 0) return res.status(401).json({ success: false, message: "Account is deactivated." });
 
         let businessId = user.business_id == null ? null : Number(user.business_id);
-        if (user.role === "super_admin" && req.headers["x-business-id"] != null) {
-            const requestedBusiness = String(req.headers["x-business-id"]).trim();
-            if (requestedBusiness.toLowerCase() === "all") {
-                businessId = null;
-            } else {
-                const selectedBusinessId = Number(requestedBusiness);
-                if (!Number.isSafeInteger(selectedBusinessId) || selectedBusinessId < 1) {
+        const requestedBusinessHeader = req.headers["x-business-id"];
+        if (user.role === "super_admin" && requestedBusinessHeader != null) {
+            const selectedBusinessId = Number(String(requestedBusinessHeader).trim());
+            if (!Number.isSafeInteger(selectedBusinessId) || selectedBusinessId < 1) {
                 return res.status(400).json({ success: false, message: "Invalid selected business." });
-                }
-                const [selectedBusinesses] = await tenant.db.execute(
-                    "SELECT id FROM businesses WHERE id = ? AND status = 'active' LIMIT 1",
-                    [selectedBusinessId],
-                );
-                if (!selectedBusinesses.length) {
-                    return res.status(403).json({ success: false, message: "The selected business is inactive or unavailable." });
-                }
-                businessId = selectedBusinessId;
             }
+            const [selectedBusinesses] = await tenant.db.execute(
+                "SELECT id FROM businesses WHERE id = ? AND status = 'active' LIMIT 1",
+                [selectedBusinessId],
+            );
+            if (!selectedBusinesses.length) {
+                return res.status(403).json({ success: false, message: "The selected business is inactive or unavailable." });
+            }
+            businessId = selectedBusinessId;
         }
 
         req.user = {
             id: user.id,
             name: user.name,
-            username: user.username,
             email: user.email,
             role: user.role,
             businessId,
@@ -67,6 +62,12 @@ export default async function auth(req, res, next) {
             tenantId: tenant.id,
             companyCode: tenant.code,
         };
+        const isWriteRequest = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
+        const requestPath = String(req.originalUrl || req.path || "").split("?")[0].replace(/\/+$/, "");
+        const isCreatingBusiness = req.method === "POST" && requestPath.endsWith("/admin/businesses");
+        if (user.role === "super_admin" && isWriteRequest && requestedBusinessHeader == null && !isCreatingBusiness) {
+            return res.status(400).json({ success: false, message: "Select a branch before making changes." });
+        }
         // Only Super Admin is global. Any account without an assigned business
         // must be repaired/mapped before it can access tenant-owned data.
         if (user.role !== "super_admin" && user.business_id == null) {

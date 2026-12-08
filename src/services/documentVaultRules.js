@@ -1,16 +1,24 @@
 export const normalizeEmail = (email) => String(email || "").trim().toLowerCase();
 
-const allowedMimeTypes = new Set(["application/pdf", "image/jpeg", "image/png"]);
+const expectedMimeByExtension = {
+  pdf: "application/pdf",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+};
+const supportedFormats = "PDF, DOC, DOCX, JPG, and PNG";
 const normalStatus = (status) => ({ pending: "in_review", review: "in_review" }[String(status || "").toLowerCase()] || String(status || "uploaded").toLowerCase());
 
 export function validateVaultFile(file, isBundle = false) {
   if (!file) return "No file uploaded.";
   const name = String(file.originalname || file.name || "");
   const mime = String(file.mimetype || file.type || "").toLowerCase();
-  const extension = name.match(/\.(pdf|jpe?g|png)$/i)?.[1]?.toLowerCase();
-  if (!extension) return "Only PDF, JPG, and PNG files are supported.";
-  const expectedMime = extension === "pdf" ? "application/pdf" : extension === "png" ? "image/png" : "image/jpeg";
-  if (mime && (!allowedMimeTypes.has(mime) || mime !== expectedMime)) return "Only PDF, JPG, and PNG files are supported.";
+  const extension = name.match(/\.(pdf|doc|docx|jpe?g|png)$/i)?.[1]?.toLowerCase();
+  if (!extension) return `Only ${supportedFormats} files are supported.`;
+  const expectedMime = expectedMimeByExtension[extension];
+  if (mime && mime !== expectedMime) return `Only ${supportedFormats} files are supported.`;
   const isPdf = extension === "pdf";
   const size = Number(file.size || 0);
   if (size > (isBundle ? 20 : 5) * 1024 * 1024) return isBundle ? "PDF bundles must be 20 MB or less." : "Files must be 5 MB or less.";

@@ -257,6 +257,7 @@ export const getStudentsWithApplications = async (req, res) => {
             JSON_OBJECT(
               'id', a.id,
               'lead_id', a.lead_id,
+              'business_id', a.business_id,
               'country_id', a.country_id,
               'city_id', a.city_id,
               'university_id', a.university_id,
@@ -522,8 +523,7 @@ export const getAssignedStudents = async (req, res) => {
 
     const counsellorId = counsellorRows[0].id;
 
-  const [students] = await rawDb.query(
-      `SELECT 
+  const [students] = await rawDb.query(`SELECT 
         l.id, 
         l.user_id,
         l.name, 
@@ -678,7 +678,7 @@ export const createApplication = async (req, res) => {
         await sendPasswordSetupEmail({
           name: new_student.name,
           email: new_student.email,
-          username: student.username,
+          companyName: req.tenant.name,
           companyCode: req.tenant.code,
           setupLink,
         });
@@ -786,7 +786,7 @@ export const createApplication = async (req, res) => {
           await sendPasswordSetupEmail({
             name: student.name || lead.name,
             email: student.email,
-            username: student.username,
+            companyName: req.tenant.name,
             companyCode: req.tenant.code,
             setupLink: `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${setupToken}`,
           });
@@ -1941,7 +1941,7 @@ export const getApplicationStats = async (req, res) => {
     };
 
     stats.forEach((stat) => {
-      const count = parseInt(stat.dataValues.count);
+      const count = parseInt(stat.count);
       result.total += count;
 
       switch (stat.status) {
