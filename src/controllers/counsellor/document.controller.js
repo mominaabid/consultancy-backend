@@ -294,6 +294,15 @@ export async function verifyDocument(req, res) {
        VALUES (?, LOWER(TRIM(?)), ?, 'verify', ?, ?)`,
       [documentId, document.student_email || lead?.email || "", document.application_id || null, req.user.id, req.user.role],
     );
+    if (document.application_id) {
+      const [apps] = await rawDb.query("SELECT user_id FROM applications WHERE id=? AND is_deleted=0 LIMIT 1", [document.application_id]);
+      await logApplicationActivity({
+        applicationId: document.application_id, studentId: apps?.[0]?.user_id || lead?.user_id,
+        actionType: "document_verified", note: "Document verified",
+        performedBy: req.user.id, performedByRole: req.user.role, performedByName: req.user.name,
+        metadata: { documentId: Number(documentId), documentTypeId: document.doc_value },
+      });
+    }
 
     // ✅ Send notification
     if (lead && lead.user_id) {
@@ -306,25 +315,20 @@ export async function verifyDocument(req, res) {
         .replace(/_/g, " ")
         .replace(/\b\w/g, (l) => l.toUpperCase());
 
-      sseManager.sendToUser(lead.user_id, {
+      const message = `Your document (${docTypeLabel}) has been verified.`;
+      const notification = String(lead.user_id) === String(req.user.id) ? null : await storeNotification(
+        lead.user_id, "document_verified", message,
+        { documentId: parseInt(documentId), applicationId: document.application_id, docType: docTypeName, reviewerId: req.user.id },
+      );
+      if (notification) sseManager.sendToUser(lead.user_id, {
+        id: notification.id,
         type: "document_verified",
         documentId: parseInt(documentId),
         applicationId: document.application_id,
-        message: `Your document (${docTypeLabel}) has been verified.`,
+        leadId: lead.id,
+        message,
         timestamp: new Date().toISOString(),
       });
-
-      await storeNotification(
-        lead.user_id,
-        "document_verified",
-        `Your document (${docTypeLabel}) has been verified.`,
-        {
-          documentId: parseInt(documentId),
-          applicationId: document.application_id,
-          docType: docTypeName,
-          reviewerId: req.user.id,
-        }
-      );
     }
 
     res.json({ success: true, message: "Document verified successfully" });
@@ -366,6 +370,15 @@ export async function rejectDocument(req, res) {
        VALUES (?, LOWER(TRIM(?)), ?, 'reject', ?, ?, JSON_OBJECT('reason', ?))`,
       [documentId, document.student_email || lead?.email || "", document.application_id || null, req.user.id, req.user.role, reason || null],
     );
+    if (document.application_id) {
+      const [apps] = await rawDb.query("SELECT user_id FROM applications WHERE id=? AND is_deleted=0 LIMIT 1", [document.application_id]);
+      await logApplicationActivity({
+        applicationId: document.application_id, studentId: apps?.[0]?.user_id || lead?.user_id,
+        actionType: "document_rejected", note: `Document rejected${reason ? `: ${reason}` : ""}`,
+        performedBy: req.user.id, performedByRole: req.user.role, performedByName: req.user.name,
+        metadata: { documentId: Number(documentId), documentTypeId: document.doc_value, reason: reason || null },
+      });
+    }
 
     // ✅ Send notification
     if (lead && lead.user_id) {
@@ -378,26 +391,20 @@ export async function rejectDocument(req, res) {
         .replace(/_/g, " ")
         .replace(/\b\w/g, (l) => l.toUpperCase());
 
-      sseManager.sendToUser(lead.user_id, {
+      const message = `Your document (${docTypeLabel}) was rejected. Reason: ${reason || "No reason provided"}`;
+      const notification = String(lead.user_id) === String(req.user.id) ? null : await storeNotification(
+        lead.user_id, "document_rejected", message,
+        { documentId: parseInt(documentId), applicationId: document.application_id, docType: docTypeName, rejectionReason: reason || null, reviewerId: req.user.id },
+      );
+      if (notification) sseManager.sendToUser(lead.user_id, {
+        id: notification.id,
         type: "document_rejected",
         documentId: parseInt(documentId),
         applicationId: document.application_id,
-        message: `Your document (${docTypeLabel}) was rejected. Reason: ${reason || "No reason provided"}`,
+        leadId: lead.id,
+        message,
         timestamp: new Date().toISOString(),
       });
-
-      await storeNotification(
-        lead.user_id,
-        "document_rejected",
-        `Your document (${docTypeLabel}) was rejected. Reason: ${reason || "No reason provided"}`,
-        {
-          documentId: parseInt(documentId),
-          applicationId: document.application_id,
-          docType: docTypeName,
-          rejectionReason: reason || null,
-          reviewerId: req.user.id,
-        }
-      );
     }
 
     res.json({ success: true, message: "Document rejected successfully" });
@@ -516,8 +523,12 @@ const docValueId = configRows[0].id;
     const [existingVaultDocs] = await rawDb.query(
       `SELECT cv.name FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
        WHERE LOWER(TRIM(d.student_email))=LOWER(TRIM(?)) AND d.doc_value=? AND d.business_id=? AND d.is_deleted=0
-        AND LOWER(d.status) NOT IN ('rejected') LIMIT 1`,
-      [lead.email, docValueId, lead.business_id],
+        AND LOWER(d.status) NOT IN ('rejected')
+        AND (d.application_id=? OR EXISTS (
+          SELECT 1 FROM application_document_links adl
+          WHERE adl.application_id=? AND adl.document_id=d.id
+        )) LIMIT 1`,
+      [lead.email, docValueId, lead.business_id, Number(application_id), Number(application_id)],
     );
     if (existingVaultDocs?.[0]) {
       return res.status(409).json({ message: `Remove the previous ${existingVaultDocs[0].name || doc_type} first, then add the new one.` });
@@ -630,6 +641,7 @@ const docValueId = configRows[0].id;
       docType: doc_type,
       uploaderRole: userRole,
       uploaderName: req.user.name,
+      uploaderId: req.user.id,
     });
 
     // ✅ Get the created document with doc_type_name

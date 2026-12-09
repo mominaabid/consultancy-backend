@@ -1,6 +1,7 @@
 import express from "express";
 import multer from "multer";
 import auth from "../../middleware/auth.middleware.js";
+import { runWithTenant } from "../../config/tenantContext.js";
 import {
   getMyApplications,
   getMyDocuments,
@@ -24,6 +25,14 @@ const upload = multer({
   },
 });
 
+// Multer's asynchronous callback can lose auth middleware's tenant context.
+const uploadFile = (req, res, next) => upload.single("file")(req, res, (error) =>
+  runWithTenant(
+    { ...req.tenant, db: req.tenantDB, businessId: req.user?.businessId },
+    () => error ? next(error) : next(),
+  ),
+);
+
 router.use(auth);
 
 router.use((req, res, next) => {
@@ -35,6 +44,6 @@ router.use((req, res, next) => {
 
 router.get("/applications", getMyApplications);
 router.get("/documents", getMyDocuments);
-router.post("/documents/upload", upload.single("file"), uploadDocument);
+router.post("/documents/upload", uploadFile, uploadDocument);
 
 export default router;

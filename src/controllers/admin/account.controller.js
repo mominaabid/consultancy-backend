@@ -161,6 +161,37 @@ export const getApplicationsForAccounts = async (req, res) => {
         ORDER BY l.name ASC
       `;
       params = [counsellorId];
+    } else if (userRole === "processing_officer") {
+      const [officerRows] = await rawDb.query(
+        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [userId],
+      );
+      const officerId = officerRows?.[0]?.id;
+      if (!officerId) return res.json({ success: true, applications: [] });
+
+      const scope = businessScope(req, "a");
+      query = `
+        SELECT
+          a.id AS applicationId,
+          COALESCE(l.id, a.user_id) AS studentId,
+          COALESCE(NULLIF(l.name, ''), student_user.name, 'Unnamed Student') AS studentName,
+          COALESCE(NULLIF(l.email, ''), student_user.email, '') AS studentEmail,
+          u.name AS university,
+          cv.name AS course,
+          a.consultancy_fee AS payableAmount,
+          a.status,
+          a.created_at AS createdAt,
+          COALESCE((SELECT SUM(sa.credit) FROM student_accounts sa WHERE sa.application_id = a.id), 0) AS totalPaid
+        FROM applications a
+        LEFT JOIN leads l ON l.id = a.lead_id AND l.is_deleted = 0
+        LEFT JOIN users student_user ON student_user.id = a.user_id AND student_user.is_deleted = 0
+        LEFT JOIN universities u ON u.id = a.university_id
+        LEFT JOIN config_values cv ON cv.id = a.course_id AND cv.type = 'course'
+        WHERE a.is_deleted = 0 AND ${scope.sql}
+          AND (a.processing_officer_id = ? OR l.assigned_processing_officer_id = ?)
+        ORDER BY studentName ASC, a.id ASC
+      `;
+      params = [...scope.params, officerId, officerId];
     } else if (userRole === "student") {
       const [leadRows] = await rawDb.query(
         'SELECT id FROM leads WHERE user_id = ? AND is_deleted = 0',
@@ -324,111 +355,85 @@ export const createTransaction = async (req, res) => {
       [transactionId]
     );
 
-    // Notifications
-    const { studentName, appReference, userId: studentUserId } = await getStudentAndAppDetails(application_id);
-
-    if (isAdminRole(userRole) || userRole === "counsellor") {
-      const message = `Payment Credited: ${formatCurrency(paid)} for application ${appReference}. Date: ${new Date(date).toLocaleString()}`;
-
-      await storeNotification(studentUserId, "payment_credited", message, {
-        studentName,
-        applicationId: application_id,
-        applicationReference: appReference,
-        amount: paid,
-        transactionType: "Payment Credited",
-        transactionDate: date,
-        creditedBy: req.user.name,
-        description: description || "Consultancy fee payment",
-      });
-
-      sseManager.sendToUser(studentUserId, {
-        type: "payment_credited",
-        message,
-        metadata: {
-          applicationId: application_id,
-          amount: paid,
-          transactionDate: date,
-        },
-      });
-    } else if (userRole === "student") {
-      const [adminUsers] = await rawDb.query(
-        'SELECT id, name, email FROM users WHERE role = "admin" AND is_deleted = 0 AND business_id = ?',
-        [application.business_id]
-      );
-
-      const message = `Payment Received: ${formatCurrency(paid)} from student ${studentName} for application ${appReference}. Date: ${new Date(date).toLocaleString()}`;
-
-      for (const admin of adminUsers) {
-        await storeNotification(admin.id, "payment_received", message, {
-          studentName,
-          applicationId: application_id,
-          applicationReference: appReference,
-          amount: paid,
-          transactionType: "Payment Received",
-          transactionDate: date,
-          description: description || "Consultancy fee payment",
-        });
-
-        sseManager.sendToUser(admin.id, {
-          type: "payment_received",
-          message,
-          metadata: {
-            applicationId: application_id,
-            studentName,
-            amount: paid,
-            transactionDate: date,
-          },
-        });
-      }
-    }
-
-    if (isAdminRole(userRole)) {
-      try {
-        const [leadRows] = await rawDb.query(
-          'SELECT name, email FROM leads WHERE user_id = ? AND is_deleted = 0',
-          [application.user_id]
-        );
-        const studentName = leadRows?.[0]?.name || "Student";
-        const studentEmail = leadRows?.[0]?.email;
-
-        const [appDetails] = await rawDb.query(
-          `SELECT u.name AS target_university, cv.name AS course
-           FROM applications a
-           LEFT JOIN universities u ON u.id = a.university_id
-           LEFT JOIN config_values cv ON cv.id = a.course_id
-           WHERE a.id = ?`,
-          [application_id]
-        );
-        const applicationDetails = appDetails?.[0]
-          ? `${appDetails[0].target_university} (${appDetails[0].course})`
-          : `Application #${application_id}`;
-
-        const previousBalance = currentBalance;
-        const remainingBalance = newBalance;
-        const adminEmails = await getAdminEmails(application.business_id);
-
-        await sendCreditNotificationEmail({
-          studentName,
-          studentEmail,
-          applicationDetails,
-          invoiceNumber: invoiceNo,
-          creditedAmount: paid,
-          previousBalance,
-          remainingBalance,
-          transactionDate: date,
-          description: description || "Consultancy fee payment",
-          adminEmails,
-        });
-      } catch (emailErr) {
-        console.error("Failed to send credit notification email:", emailErr);
-      }
-    }
-
     res.status(201).json({
       success: true,
       message: "Payment recorded successfully",
       transaction: accountTx?.[0] || null,
       newBalance: newBalance,
+    });
+
+    // Persisted payment is the critical path. Keep notification/email work off
+    // the HTTP response path so a slow external email provider cannot make the
+    // Add Payment form appear stuck after the transaction has been saved.
+    setImmediate(() => {
+      (async () => {
+        const { studentName, appReference, userId: studentUserId } = await getStudentAndAppDetails(application_id);
+
+        if (isAdminRole(userRole) || userRole === "counsellor") {
+          const message = `Payment Credited: ${formatCurrency(paid)} for application ${appReference}. Date: ${new Date(date).toLocaleString()}`;
+          await storeNotification(studentUserId, "payment_credited", message, {
+            studentName, applicationId: application_id, applicationReference: appReference,
+            amount: paid, transactionType: "Payment Credited", transactionDate: date,
+            creditedBy: req.user.name, description: description || "Consultancy fee payment",
+          });
+          sseManager.sendToUser(studentUserId, {
+            type: "payment_credited", message,
+            metadata: { applicationId: application_id, amount: paid, transactionDate: date },
+          });
+        } else if (userRole === "student") {
+          const [adminUsers] = await rawDb.query(
+            'SELECT id, name, email FROM users WHERE role = "admin" AND is_deleted = 0 AND business_id = ?',
+            [application.business_id]
+          );
+          const message = `Payment Received: ${formatCurrency(paid)} from student ${studentName} for application ${appReference}. Date: ${new Date(date).toLocaleString()}`;
+          for (const admin of adminUsers) {
+            await storeNotification(admin.id, "payment_received", message, {
+              studentName, applicationId: application_id, applicationReference: appReference,
+              amount: paid, transactionType: "Payment Received", transactionDate: date,
+              description: description || "Consultancy fee payment",
+            });
+            sseManager.sendToUser(admin.id, {
+              type: "payment_received", message,
+              metadata: { applicationId: application_id, studentName, amount: paid, transactionDate: date },
+            });
+          }
+        }
+
+        if (isAdminRole(userRole)) {
+          try {
+            const [[lead]] = await rawDb.query(
+              'SELECT name, email FROM leads WHERE user_id = ? AND is_deleted = 0 LIMIT 1',
+              [application.user_id]
+            );
+            const [[appDetails]] = await rawDb.query(
+              `SELECT u.name AS target_university, cv.name AS course
+               FROM applications a
+               LEFT JOIN universities u ON u.id = a.university_id
+               LEFT JOIN config_values cv ON cv.id = a.course_id
+               WHERE a.id = ?`,
+              [application_id]
+            );
+            await sendCreditNotificationEmail({
+              studentName: lead?.name || "Student",
+              studentEmail: lead?.email,
+              applicationDetails: appDetails
+                ? `${appDetails.target_university} (${appDetails.course})`
+                : `Application #${application_id}`,
+              invoiceNumber: invoiceNo,
+              creditedAmount: paid,
+              previousBalance: currentBalance,
+              remainingBalance: newBalance,
+              transactionDate: date,
+              description: description || "Consultancy fee payment",
+              adminEmails: await getAdminEmails(application.business_id),
+            });
+          } catch (emailErr) {
+            console.error("Failed to send credit notification email:", emailErr);
+          }
+        }
+      })().catch((notificationError) => {
+        console.error("Failed to process payment notifications:", notificationError);
+      });
     });
   } catch (error) {
     console.error("createTransaction error:", error);
@@ -603,6 +608,13 @@ async function assertLeadAccountAccess(lead, userRole, userId) {
     const counsellorId = await getCounsellorIdForUser(userId);
     return !!counsellorId && lead.counsellor_id === counsellorId;
   }
+  if (userRole === "processing_officer") {
+    const [rows] = await rawDb.query(
+      "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+      [userId],
+    );
+    return !!rows?.[0]?.id && lead.assigned_processing_officer_id === rows[0].id;
+  }
   if (userRole === "student") {
     return lead.user_id === userId;
   }
@@ -630,6 +642,15 @@ export const getLeadsForAccounts = async (req, res) => {
       if (!counsellorId) return res.json({ success: true, leads: [] });
       sql += " AND l.counsellor_id = ?";
       params.push(counsellorId);
+    } else if (userRole === "processing_officer") {
+      const [officerRows] = await rawDb.query(
+        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [userId],
+      );
+      const officerId = officerRows?.[0]?.id;
+      if (!officerId) return res.json({ success: true, leads: [] });
+      sql += " AND l.assigned_processing_officer_id = ?";
+      params.push(officerId);
     } else if (userRole === "student") {
       sql += " AND l.user_id = ?";
       params.push(userId);
@@ -714,24 +735,28 @@ export const createLeadTransaction = async (req, res) => {
 
     const [accountTx] = await rawDb.query("SELECT * FROM student_accounts WHERE id = ?", [result.insertId]);
 
-    if (lead.user_id && (isAdminRole(userRole) || userRole === "counsellor")) {
-      const message = `Payment Credited: ${formatCurrency(paid)} for Lead #${lead.id}. Date: ${new Date(date).toLocaleString()}`;
-      await storeNotification(lead.user_id, "payment_credited", message, {
-        leadId: lead.id, amount: paid, transactionDate: date,
-      });
-      sseManager.sendToUser(lead.user_id, {
-        type: "payment_credited",
-        message,
-        metadata: { leadId: lead.id, amount: paid, transactionDate: date },
-      });
-    }
-
     res.status(201).json({
       success: true,
       message: "Payment recorded successfully",
       transaction: accountTx?.[0] || null,
       newBalance,
     });
+
+    if (lead.user_id && (isAdminRole(userRole) || userRole === "counsellor")) {
+      setImmediate(() => {
+        const message = `Payment Credited: ${formatCurrency(paid)} for Lead #${lead.id}. Date: ${new Date(date).toLocaleString()}`;
+        storeNotification(lead.user_id, "payment_credited", message, {
+          leadId: lead.id, amount: paid, transactionDate: date,
+        }).then(() => {
+          sseManager.sendToUser(lead.user_id, {
+            type: "payment_credited", message,
+            metadata: { leadId: lead.id, amount: paid, transactionDate: date },
+          });
+        }).catch((notificationError) => {
+          console.error("Failed to process lead payment notification:", notificationError);
+        });
+      });
+    }
   } catch (error) {
     console.error("createLeadTransaction error:", error);
     res.status(500).json({ success: false, message: error.message });
@@ -842,6 +867,25 @@ export const getTransactionsByApplication = async (req, res) => {
         );
         if (leadRows && leadRows.length > 0) hasAccess = true;
       }
+    } else if (userRole === "processing_officer") {
+      const [officerRows] = await rawDb.query(
+        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [userId],
+      );
+      const officerId = officerRows?.[0]?.id;
+      if (officerId) {
+        if (String(application.processing_officer_id) === String(officerId)) {
+          hasAccess = true;
+        } else if (application.lead_id) {
+          const leadScope = businessScope(req, "l");
+          const [assignedRows] = await rawDb.query(
+            `SELECT l.id FROM leads l WHERE l.id = ? AND l.is_deleted = 0
+               AND l.assigned_processing_officer_id = ? AND ${leadScope.sql} LIMIT 1`,
+            [application.lead_id, officerId, ...leadScope.params],
+          );
+          hasAccess = assignedRows.length > 0;
+        }
+      }
     } else if (userRole === "student") {
       const [leadRows] = await rawDb.query(
         'SELECT * FROM leads WHERE user_id = ? AND is_deleted = 0',
@@ -861,8 +905,8 @@ export const getTransactionsByApplication = async (req, res) => {
     }
 
     const [transactions] = await rawDb.query(
-      'SELECT * FROM student_accounts WHERE application_id = ? ORDER BY date ASC, id ASC',
-      [applicationId]
+      `SELECT * FROM student_accounts WHERE application_id = ? AND (${businessScope(req).sql}) ORDER BY date ASC, id ASC`,
+      [applicationId, ...businessScope(req).params]
     );
 
     res.json({
@@ -1136,6 +1180,94 @@ export const getAllTransactions = async (req, res) => {
           });
         }
       }
+
+      return res.json({ success: true, transactions: results });
+    }
+
+    // Processing officer: account transactions are limited to leads assigned
+    // to this officer and applications assigned directly to this officer.
+    if (userRole === "processing_officer") {
+      const [officerRows] = await rawDb.query(
+        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [userId],
+      );
+      const officerId = officerRows?.[0]?.id;
+      if (!officerId) return res.json({ success: true, transactions: [] });
+
+      const leadScope = businessScope(req, "l");
+      const [leads] = await rawDb.query(
+        `SELECT id, name, user_id FROM leads l
+         WHERE l.is_deleted = 0 AND ${leadScope.sql}
+           AND l.assigned_processing_officer_id = ?`,
+        [...leadScope.params, officerId],
+      );
+      const leadIds = leads.map((lead) => lead.id);
+      const leadMap = Object.fromEntries(leads.map((lead) => [String(lead.id), lead.name]));
+
+      const appScope = businessScope(req, "a");
+      const appConditions = ["a.processing_officer_id = ?"];
+      const appParams = [officerId];
+      if (leadIds.length) {
+        appConditions.push("a.lead_id IN (?)");
+        appParams.push(leadIds);
+      }
+      const [apps] = await rawDb.query(
+        `SELECT a.id, a.lead_id, a.user_id, student_user.name AS user_name
+         FROM applications a
+         LEFT JOIN users student_user ON student_user.id = a.user_id AND student_user.is_deleted = 0
+         WHERE a.is_deleted = 0 AND ${appScope.sql}
+           AND (${appConditions.join(" OR ")})`,
+        [...appScope.params, ...appParams],
+      );
+      const appIds = apps.map((app) => app.id);
+      const appLeadMap = Object.fromEntries(apps.map((app) => [String(app.id), app.lead_id]));
+      const appStudentMap = Object.fromEntries(apps.map((app) => [String(app.id), app.user_name]));
+
+      const transactionConditions = [];
+      const transactionParams = [];
+      if (appIds.length) {
+        transactionConditions.push("sa.application_id IN (?)");
+        transactionParams.push(appIds);
+      }
+      if (leadIds.length) {
+        transactionConditions.push("sa.lead_id IN (?)");
+        transactionParams.push(leadIds);
+      }
+      if (!transactionConditions.length) return res.json({ success: true, transactions: [] });
+
+      const accountScope = businessScope(req, "sa");
+      const [transactions] = await rawDb.query(
+        `SELECT sa.* FROM student_accounts sa
+         WHERE ${accountScope.sql} AND (${transactionConditions.join(" OR ")})
+         ORDER BY sa.date ASC, sa.id ASC`,
+        [...accountScope.params, ...transactionParams],
+      );
+
+      const runningBalances = new Map();
+      const results = transactions.map((tx) => {
+        const applicationId = tx.application_id;
+        const leadId = tx.lead_id || appLeadMap[String(applicationId)];
+        const key = applicationId ? `app:${applicationId}` : `lead:${leadId}`;
+        const previousBalance = runningBalances.get(key) || 0;
+        const debit = Number(tx.debit) || 0;
+        const credit = Number(tx.credit) || 0;
+        const balance = previousBalance + debit - credit;
+        runningBalances.set(key, balance);
+        return {
+          id: tx.id,
+          studentName: leadMap[String(leadId)] || appStudentMap[String(applicationId)] || "Unknown Student",
+          invoiceNo: tx.invoice_no,
+          debit,
+          credit,
+          balance,
+          previousBalance,
+          netBalance: balance,
+          date: tx.date,
+          description: tx.description,
+          applicationId: applicationId || null,
+          leadId: tx.lead_id || leadId || null,
+        };
+      });
 
       return res.json({ success: true, transactions: results });
     }

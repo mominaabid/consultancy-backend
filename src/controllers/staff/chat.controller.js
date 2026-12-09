@@ -67,6 +67,25 @@ export async function getMessages(req, res) {
       [chosenChannel, chosenChannel, limit],
     );
 
+    // Opening General clears its persisted notification badges as well as the
+    // message view. Keep this scoped to General channel notifications.
+    const unreadNotifications = await db.Notification.findAll({
+      where: { user_id: req.user.id, type: "staff_chat_message", is_read: 0 },
+    });
+    const generalNotificationIds = unreadNotifications
+      .filter((notification) => {
+        let metadata = notification.metadata;
+        if (typeof metadata === "string") {
+          try { metadata = JSON.parse(metadata); } catch { metadata = {}; }
+        }
+        return metadata?.channel === chosenChannel;
+      })
+      .map((notification) => notification.id)
+      .filter((id) => id != null);
+    await Promise.all(generalNotificationIds.map((id) =>
+      db.Notification.update({ is_read: 1 }, { where: { id, user_id: req.user.id } }),
+    ));
+
     res.json({ success: true, messages: rows.reverse() });
   } catch (error) {
     console.error("getMessages error:", error);
@@ -86,7 +105,7 @@ export async function sendMessage(req, res) {
         return res.status(400).json({ success: false, message: "Cannot message yourself" });
       }
       const [recipientRows] = await rawDb.query(
-        `SELECT id, name, role FROM users WHERE id = ? AND is_deleted = 0 AND role IN ('admin','counsellor','processing_officer') AND (${businessScope(req).sql})`,
+        `SELECT id, name, role FROM users WHERE id = ? AND is_deleted = 0 AND role IN ('super_admin','admin','counsellor','processing_officer') AND (${businessScope(req).sql})`,
         [recipient_id, ...businessScope(req).params],
       );
       if (!recipientRows || recipientRows.length === 0) {
@@ -153,6 +172,47 @@ export async function sendMessage(req, res) {
     };
 
     staffSocketManager.broadcastMessage(req.user.tenantId, chosenChannel, fullMessage);
+
+    // General is a tenant-wide staff channel. Persist a notification for each
+    // active staff member except the sender so offline staff see it too.
+    try {
+      const [recipients] = await rawDb.query(
+        `SELECT id FROM users
+         WHERE id <> ? AND is_deleted = 0 AND is_active = 1
+           AND role IN ('super_admin', 'admin', 'counsellor', 'processing_officer')`,
+        [req.user.id],
+      );
+      const preview = message.trim().slice(0, 100);
+      const notificationResults = await Promise.allSettled(recipients.map(async ({ id }) => {
+        const recipientId = Number(id);
+        const metadata = {
+          channel: chosenChannel,
+          senderId: Number(req.user.id),
+          senderName: req.user.name,
+          senderRole: req.user.role,
+          preview,
+        };
+        const notification = await storeNotification(
+          recipientId,
+          "staff_chat_message",
+          `New message in ${chosenChannel} from ${req.user.name}: ${preview}`,
+          metadata,
+        );
+        sseManager.sendToUser(recipientId, {
+          id: notification.id,
+          type: "staff_chat_message",
+          message: notification.message,
+          metadata,
+        });
+      }));
+      const failedNotifications = notificationResults.filter((result) => result.status === "rejected");
+      if (failedNotifications.length) {
+        console.error(`Failed to deliver ${failedNotifications.length} staff channel notification(s):`, failedNotifications[0].reason);
+      }
+    } catch (notificationError) {
+      // Message delivery must succeed even if a notification cannot be saved.
+      console.error("Failed to notify staff General channel recipients:", notificationError);
+    }
 
     res.status(201).json({ success: true, data: fullMessage });
   } catch (error) {

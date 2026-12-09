@@ -238,8 +238,12 @@ export const uploadDocument = async (req, res) => {
     const [activeVaultDocs] = await rawDb.query(
       `SELECT d.id, cv.name FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
        WHERE LOWER(TRIM(d.student_email))=LOWER(TRIM(?)) AND d.doc_value=? AND d.business_id=? AND d.is_deleted=0
-        AND LOWER(d.status) NOT IN ('rejected') LIMIT 1`,
-      [lead.email, docValueId, lead.business_id],
+        AND LOWER(d.status) NOT IN ('rejected')
+        AND (d.application_id=? OR EXISTS (
+          SELECT 1 FROM application_document_links adl
+          WHERE adl.application_id=? AND adl.document_id=d.id
+        )) LIMIT 1`,
+      [lead.email, docValueId, lead.business_id, Number(application_id), Number(application_id)],
     );
     if (activeVaultDocs?.[0]) {
       return res.status(409).json({ success: false, message: `Remove the previous ${activeVaultDocs[0].name || doc_type} first, then add the new one.` });
@@ -282,6 +286,7 @@ export const uploadDocument = async (req, res) => {
       docType: doc_type,
       uploaderRole: req.user.role,
       uploaderName: req.user.name || lead.name,
+      uploaderId: req.user.id,
     });
 
     const [docRows] = await rawDb.query(

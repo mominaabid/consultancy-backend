@@ -7,7 +7,7 @@ import { runWithTenant } from "../config/tenantContext.js";
 import rawDb from "../config/db.js";
 
 // Staff roles that can use the staff todo/chat module.
-const STAFF_ROLES = ["admin", "counsellor", "processing_officer"];
+const STAFF_ROLES = ["super_admin", "admin", "counsellor", "processing_officer"];
 
 class StaffSocketManager {
   constructor() {

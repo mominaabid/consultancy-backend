@@ -1,11 +1,19 @@
 import rawDb from "../../config/db.js";
 
 // Canonical module list per role — the source of truth for what CAN be toggled.
-// A role/module pair with no row in the DB defaults to enabled.
+// A role/module pair with no row in the DB defaults to enabled, except
+// Accounts, which must be explicitly enabled by an administrator.
 const ROLE_MODULES = {
   counsellor: ["dashboard", "leads", "applications", "accounts", "chats"],
-  processing_officer: ["dashboard", "leads", "applications"],
+  processing_officer: ["dashboard", "leads", "applications", "accounts"],
 };
+
+function defaultModuleEnabled(role, moduleKey) {
+  if ((role === "counsellor" || role === "processing_officer") && moduleKey === "accounts") {
+    return false;
+  }
+  return true;
+}
 
 // Business admins always manage their own business. A global Super Admin may
 // optionally select a business with ?businessId=...; the default is business 1.
@@ -33,7 +41,7 @@ export async function getRolePermissions(req, res) {
     const stored = new Map(rows.map((r) => [r.module_key, !!r.is_enabled]));
     const permissions = modules.map((m) => ({
       module_key: m,
-      is_enabled: stored.has(m) ? stored.get(m) : true,
+      is_enabled: stored.has(m) ? stored.get(m) : defaultModuleEnabled(role, m),
     }));
 
     res.json({ success: true, data: { role, business_id: businessId, permissions } });
@@ -99,7 +107,7 @@ export async function getMyModuleAccess(req, res) {
     const stored = new Map(rows.map((r) => [r.module_key, !!r.is_enabled]));
     const permissions = {};
     modules.forEach((m) => {
-      permissions[m] = stored.has(m) ? stored.get(m) : true;
+      permissions[m] = stored.has(m) ? stored.get(m) : defaultModuleEnabled(role, m);
     });
     res.json({ success: true, data: { role, business_id: businessId, permissions } });
   } catch (error) {
@@ -128,7 +136,7 @@ export function requireModule(moduleKey) {
         "SELECT is_enabled FROM role_module_permissions WHERE business_id = ? AND role = ? AND module_key = ?",
         [businessId, role, moduleKey],
       );
-      const isEnabled = rows.length > 0 ? !!rows[0].is_enabled : true;
+      const isEnabled = rows.length > 0 ? !!rows[0].is_enabled : defaultModuleEnabled(role, moduleKey);
       if (!isEnabled) {
         return res.status(403).json({
           success: false,

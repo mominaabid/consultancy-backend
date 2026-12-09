@@ -1,6 +1,7 @@
 import { Router } from "express";
 import {
   getReadyLeadsForOfficer,
+  createLead,
   getAllLeads,
   getLeadById,
   updateStage,
@@ -44,6 +45,7 @@ router.get("/ready-leads", requireModule("applications"), getReadyLeadsForOffice
 // Reuse the Leads page APIs while limiting record reads and edits to leads
 // assigned to the signed-in processing officer.
 router.get("/leads", requireModule("leads"), getAllLeads);
+router.post("/leads", requireModule("leads"), createLead);
 router.get("/leads/:id/logs", requireModule("leads"), requireAssignedLeadForLogs, getLeadLogs);
 router.get("/leads/:id/stage-notes", requireModule("leads"), getStageNotes);
 router.post("/leads/:id/stage-notes", requireModule("leads"), addStageNote);

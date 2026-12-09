@@ -12,9 +12,10 @@ export async function logApplicationActivity({
   performedByRole,
   performedByName,
   metadata,
+  connection = rawDb,
 }) {
   try {
-    const [result] = await rawDb.query(
+    const [result] = await connection.query(
       `INSERT INTO application_activity_logs
        (application_id, student_id, action_type, from_status, to_status, note, user_id, performed_by_role, performed_by_name, metadata, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,

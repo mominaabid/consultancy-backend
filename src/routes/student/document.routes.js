@@ -3,6 +3,7 @@ import express from "express";
 import multer from "multer";
 import auth from "../../middleware/auth.middleware.js";
 import role from "../../middleware/role.middleware.js";
+import { runWithTenant } from "../../config/tenantContext.js";
 
 import {
   getMyDocuments,
@@ -46,6 +47,15 @@ const upload = multer({
   },
 });
 
+// Multipart parsing may resume outside the AsyncLocalStorage scope established
+// by auth. Re-enter the verified tenant context before controller DB queries.
+const uploadFile = (req, res, next) => upload.single("file")(req, res, (error) =>
+  runWithTenant(
+    { ...req.tenant, db: req.tenantDB, businessId: req.user?.businessId },
+    () => error ? next(error) : next(),
+  ),
+);
+
 // ============================================
 // ✅ AUTHENTICATED ROUTES
 // ============================================
@@ -57,7 +67,7 @@ router.get("/mobile-docs", getMobileDocs);
 
 // Student routes
 router.get("/", getMyDocuments);
-router.post("/upload", upload.single("file"), uploadDocument);
+router.post("/upload", uploadFile, uploadDocument);
 router.delete("/:id", deleteDocument);
 
 // ============================================
@@ -72,7 +82,7 @@ router.get(
 router.post(
   "/counsellor/documents/upload-for-student",
   role("counsellor", "admin"),
-  upload.single("file"),
+  uploadFile,
   uploadDocument
 );
 

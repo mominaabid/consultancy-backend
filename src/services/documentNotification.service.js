@@ -6,9 +6,13 @@ export async function notifyDocumentUploaded({
   lead,
   applicationId = null,
   documentId,
+  documentIds = null,
   docType,
+  includedDocTypes = null,
+  collectiveDocIds = [],
   uploaderRole,
   uploaderName,
+  uploaderId,
 }) {
   if (!lead?.id || !documentId) return;
 
@@ -60,27 +64,54 @@ export async function notifyDocumentUploaded({
     // Every document share is relevant to the team working on the lead, so
     // notify all active admins as well as the student and assigned staff.
     const [admins] = await rawDb.query(
-      "SELECT id FROM users WHERE role = 'admin' AND is_deleted = 0",
+      "SELECT id FROM users WHERE role IN ('admin', 'super_admin') AND is_deleted = 0",
     );
     admins?.forEach(({ id }) => recipients.add(String(id)));
 
-    const label = String(docType || "document").replace(/_/g, " ");
+    // Do not send a user a notification for their own upload/share action.
+    if (uploaderId != null) recipients.delete(String(uploaderId));
+
+    let includedTypes = Array.isArray(includedDocTypes)
+      ? [...new Set(includedDocTypes.map((value) => String(value || "").replace(/_/g, " ").trim()).filter(Boolean))]
+      : [];
+    if (!includedTypes.length && Array.isArray(docType)) {
+      includedTypes = [...new Set(docType.map((value) => String(value || "").replace(/_/g, " ").trim()).filter(Boolean))];
+    }
+    if (!includedTypes.length && Array.isArray(collectiveDocIds) && collectiveDocIds.length) {
+      const ids = [...new Set(collectiveDocIds.map(Number).filter(Number.isInteger))];
+      if (ids.length) {
+        const [types] = await rawDb.query(
+          `SELECT name FROM config_values WHERE id IN (${ids.map(() => "?").join(",")}) AND type='document_type' AND is_deleted=0`,
+          ids,
+        );
+        includedTypes = (types || []).map(({ name }) => name).filter(Boolean);
+      }
+    }
+    const label = String(Array.isArray(docType) ? "document" : docType || "document").replace(/_/g, " ");
     const uploader = uploaderName || uploaderRole || "A user";
-    const message = `${uploader} shared ${label} for ${lead.name || "the student"}${applicationId ? ` (Application #${applicationId})` : ""}.`;
+    const sharedDescription = includedTypes.length > 1
+      ? `a PDF containing ${includedTypes.join(", ")}`
+      : includedTypes.length === 1
+        ? `${label} (PDF containing ${includedTypes[0]})`
+        : label;
+    const message = `${uploader} shared ${sharedDescription} for ${lead.name || "the student"}${applicationId ? ` (Application #${applicationId})` : ""}.`;
     const metadata = {
       documentId: Number(documentId),
+      documentIds: Array.isArray(documentIds) ? documentIds.map(Number).filter(Number.isInteger) : [Number(documentId)],
       applicationId: applicationId ? Number(applicationId) : null,
       leadId: Number(lead.id),
       studentId: studentUserId ? Number(studentUserId) : Number(lead.id),
       docType: label,
+      includedDocumentTypes: includedTypes,
       uploadedByRole: uploaderRole || null,
       uploadedByName: uploaderName || null,
     };
 
     await Promise.all([...recipients].map(async (userId) => {
       try {
-        await storeNotification(userId, "document_shared", message, metadata);
+        const notification = await storeNotification(userId, "document_shared", message, metadata);
         sseManager.sendToUser(userId, {
+          id: notification.id,
           type: "document_shared",
           message,
           timestamp: new Date().toISOString(),

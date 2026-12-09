@@ -80,6 +80,8 @@ export async function sendLeadAssignmentEmail({
     throw new Error("Lead information is missing");
   }
 
+  const idempotencyKey = `lead-assignment/${lead.id ?? "unknown"}/${Date.now()}/${Math.random().toString(36).slice(2, 10)}`;
+
   try {
 
     const { data, error } = await resend.emails.send({
@@ -123,7 +125,7 @@ export async function sendLeadAssignmentEmail({
           </div>
         `,
       }),
-    });
+    }, { idempotencyKey });
 
     if (error) {
       throw error;

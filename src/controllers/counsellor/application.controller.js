@@ -167,10 +167,10 @@ const sendStatusUpdateEmail = async (
     if (!student || !student.email) {
       return;
     }
-const universityRow = await db.University.findByPk(application.university_id, {
-      attributes: ["name"],
-    });
-    const courseNameResolved = await getConfigNameById(application.course_id, "course");
+const [universityRow, courseNameResolved] = await Promise.all([
+      db.University.findByPk(application.university_id, { attributes: ["name"] }),
+      getConfigNameById(application.course_id, "course"),
+    ]);
 
     const name = student.name || "Student";
     const email = student.email;
@@ -654,13 +654,15 @@ export const createApplication = async (req, res) => {
 
       lead = await Lead.findOne({ where: { id: created.id }, attributes: leadAttributes });
 
-      await logActivity({
+      void logActivity({
         leadId: lead.id,
         actionType: "lead_created",
         note: `Lead auto-created by admin while creating a direct application (no pre-existing lead)`,
         performedBy: requesterId,
         performedByRole: req.user.role,
         performedByName: req.user.name,
+      }).catch((activityError) => {
+        console.error("Failed to log auto-created lead activity:", activityError);
       });
 
       if (student.password_hash === "PENDING_SETUP" && Number(student.is_active) === 0) try {
@@ -675,12 +677,14 @@ export const createApplication = async (req, res) => {
           { expiresIn: "24h" },
         );
         const setupLink = `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${token}`;
-        await sendPasswordSetupEmail({
+        void sendPasswordSetupEmail({
           name: new_student.name,
           email: new_student.email,
           companyName: req.tenant.name,
           companyCode: req.tenant.code,
           setupLink,
+        }).catch((emailError) => {
+          console.error("Failed to send password setup email for direct application:", emailError);
         });
       } catch (setupErr) {
         console.error("⚠️ Failed to send password setup email for direct application:", setupErr);
@@ -777,24 +781,20 @@ export const createApplication = async (req, res) => {
       lead.user_id = student.id;
 
       if (student.password_hash === "PENDING_SETUP" && Number(student.is_active) === 0) {
-        try {
-          const setupToken = jwt.sign(
+        const setupToken = jwt.sign(
             { id: student.id, email: student.email, role: "student", purpose: "setup", tenantId: req.tenant.id, companyCode: req.tenant.code },
             process.env.JWT_SECRET,
             { expiresIn: "24h" },
-          );
-          await sendPasswordSetupEmail({
+        );
+        void sendPasswordSetupEmail({
             name: student.name || lead.name,
             email: student.email,
             companyName: req.tenant.name,
             companyCode: req.tenant.code,
             setupLink: `${process.env.FRONTEND_URL}/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${setupToken}`,
-          });
-        } catch (emailError) {
-          // Account/application creation should still succeed if mail delivery
-          // is temporarily unavailable; the counsellor can resend the link.
+        }).catch((emailError) => {
           console.error("Failed to send student password setup email:", emailError);
-        }
+        });
       }
     }
 
@@ -813,13 +813,7 @@ export const createApplication = async (req, res) => {
       processing_officer_id: creatingOfficerId,
     });
 
-const universityRow = await db.University.findByPk(application.university_id, {
-      attributes: ["name"],
-    });
-    const courseNameResolved = await getConfigNameById(application.course_id, "course");
-    const universityName = universityRow?.name || "N/A";
-    const finalCourseName = courseNameResolved || "N/A";
-    await AccountTransaction.create({
+    const transactionPromise = AccountTransaction.create({
       invoice_no: `FEE-${application.id}`,
       user_id: application.user_id,
       application_id: application.id,
@@ -829,6 +823,13 @@ const universityRow = await db.University.findByPk(application.university_id, {
       date: new Date(),
       description: "Initial consultancy fee",
     });
+    const [universityRow, courseNameResolved] = await Promise.all([
+      db.University.findByPk(application.university_id, { attributes: ["name"] }),
+      getConfigNameById(application.course_id, "course"),
+    ]);
+    const universityName = universityRow?.name || "N/A";
+    const finalCourseName = courseNameResolved || "N/A";
+    await transactionPromise;
 
     // Notification logic...
     (async () => {
@@ -899,9 +900,11 @@ const universityRow = await db.University.findByPk(application.university_id, {
       }
     })();
 
-    await sendStatusUpdateEmail(application, application.status);
+    // Email delivery is external I/O; let the application save response return
+    // without waiting for provider/network latency.
+    void sendStatusUpdateEmail(application, application.status);
 
-    await logApplicationActivity({
+    const activityWrites = [logApplicationActivity({
       applicationId: application.id,
       studentId: application.user_id,
       actionType: "application_created",
@@ -909,7 +912,7 @@ const universityRow = await db.University.findByPk(application.university_id, {
       performedBy: requesterId,
       performedByRole: req.user.role,
       performedByName: req.user.name,
-    });
+    })];
 
     // Keep lead-level Notes and Logs in sync when an application is created
     // from the lead's action menu. The application timeline above remains the
@@ -917,7 +920,7 @@ const universityRow = await db.University.findByPk(application.university_id, {
     // the lead record as well.
     if (lead?.id) {
       const leadApplicationNote = `Application created: ${universityName} (${finalCourseName}) · Application #${application.id}`;
-      await logActivity({
+      activityWrites.push(logActivity({
         leadId: lead.id,
         actionType: "application_created",
         note: leadApplicationNote,
@@ -925,8 +928,8 @@ const universityRow = await db.University.findByPk(application.university_id, {
         performedBy: requesterId,
         performedByRole: req.user.role,
         performedByName: req.user.name,
-      });
-      await logActivity({
+      }));
+      activityWrites.push(logActivity({
         leadId: lead.id,
         actionType: "note_added",
         note: `[Application] ${leadApplicationNote}`,
@@ -934,13 +937,15 @@ const universityRow = await db.University.findByPk(application.university_id, {
         performedBy: requesterId,
         performedByRole: req.user.role,
         performedByName: req.user.name,
-      });
+      }));
     }
+    await Promise.all(activityWrites);
 
-    const student = await User.findByPk(lead.user_id, {
-      attributes: ["id", "name", "email"],
-    });
-    try {
+    void (async () => {
+      const student = await User.findByPk(lead.user_id, {
+        attributes: ["id", "name", "email"],
+      });
+      try {
     if (student && student.id) {
       sseManager.sendToUser(student.id, {
         type: "application_created",
@@ -1004,6 +1009,9 @@ const universityRow = await db.University.findByPk(application.university_id, {
         notifErr,
       );
     }
+    })().catch((notifErr) => {
+      console.error("Failed to load application notification recipient:", notifErr);
+    });
 
     res.status(201).json({
       success: true,
@@ -1027,7 +1035,7 @@ const universityRow = await db.University.findByPk(application.university_id, {
 export const updateApplication = async (req, res) => {
   try {
     const { id } = req.params;
-    const isAdmin = req.user?.role === "admin";
+    const isAdmin = ["admin", "super_admin"].includes(req.user?.role);
     const {
       user_id,
       country_id,
@@ -1169,7 +1177,9 @@ export const updateApplication = async (req, res) => {
 
     // Send email if status changed
     if (status && status !== oldStatus) {
-      await sendStatusUpdateEmail(updatedApplication, status, oldStatus);
+      // Email delivery is external I/O. The status change is already saved,
+      // so don't hold the API response open for provider or network timeouts.
+      void sendStatusUpdateEmail(updatedApplication, status, oldStatus);
     }
 
     // Notify the student too — this endpoint previously only emailed them on

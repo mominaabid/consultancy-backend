@@ -244,6 +244,23 @@ export async function verifyDocument(req, res) {
       [req.user.id, id]
     );
 
+    if (docRows[0].application_id) {
+      const [applications] = await rawDb.query(
+        "SELECT user_id FROM applications WHERE id = ? AND is_deleted = 0 LIMIT 1",
+        [docRows[0].application_id],
+      );
+      await logApplicationActivity({
+        applicationId: docRows[0].application_id,
+        studentId: applications?.[0]?.user_id || docRows[0].student_id,
+        performedBy: req.user.id,
+        performedByName: req.user.name || req.user.full_name || "Staff",
+        performedByRole: req.user.role,
+        actionType: "document_verified",
+        note: `Verified ${docRows[0].document_type || "document"}`,
+        metadata: { documentId: Number(id) },
+      });
+    }
+
     res.json({
       success: true,
       message: "Document verified successfully",
@@ -294,6 +311,23 @@ export async function rejectDocument(req, res) {
        WHERE id = ?`,
       [reason, req.user.id, id]
     );
+
+    if (docRows[0].application_id) {
+      const [applications] = await rawDb.query(
+        "SELECT user_id FROM applications WHERE id = ? AND is_deleted = 0 LIMIT 1",
+        [docRows[0].application_id],
+      );
+      await logApplicationActivity({
+        applicationId: docRows[0].application_id,
+        studentId: applications?.[0]?.user_id || docRows[0].student_id,
+        performedBy: req.user.id,
+        performedByName: req.user.name || req.user.full_name || "Staff",
+        performedByRole: req.user.role,
+        actionType: "document_rejected",
+        note: `Rejected ${docRows[0].document_type || "document"}: ${reason}`,
+        metadata: { documentId: Number(id), reason },
+      });
+    }
 
     res.json({
       success: true,
@@ -395,10 +429,14 @@ export async function uploadDocument(req, res) {
         .status(400)
         .json({ success: false, message: "No file uploaded" });
     }
+    const applicationId = Number(application_id);
     if (!application_id) {
       return res
         .status(400)
         .json({ success: false, message: "application_id is required" });
+    }
+    if (!Number.isSafeInteger(applicationId) || applicationId < 1) {
+      return res.status(400).json({ success: false, message: "Invalid application_id" });
     }
 
     // Get lead by email or user ID
@@ -435,25 +473,19 @@ export async function uploadDocument(req, res) {
     const fileError = validateVaultFile(file, false);
     if (fileError) return res.status(400).json({ success: false, message: fileError });
 
-    // Verify application belongs to this student
+    // Application documents must belong to this student.
     const [appRows] = await rawDb.query(
-      `SELECT id, lead_id, user_id 
-       FROM applications 
-       WHERE id = ? AND is_deleted = 0`,
-      [parseInt(application_id)]
+      `SELECT id, lead_id, user_id FROM applications WHERE id = ? AND is_deleted = 0`,
+      [applicationId]
     );
 
     if (!appRows || appRows.length === 0) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Application not found" });
+      return res.status(404).json({ success: false, message: "Application not found" });
     }
 
     const app = appRows[0];
     if (app.lead_id !== lead.id && app.user_id !== lead.user_id) {
-      return res
-        .status(403)
-        .json({ success: false, message: "Access denied to this application" });
+      return res.status(403).json({ success: false, message: "Access denied to this application" });
     }
 
     // Get document type ID for the main document
@@ -526,28 +558,17 @@ export async function uploadDocument(req, res) {
       }
     }
 
-    // Guard duplicates by normalized student identity, across every application.
     const docTypeName = await getDocTypeName(docValueId);
-    const [activeVaultDocs] = await rawDb.query(
-      `SELECT id FROM student_documents WHERE LOWER(TRIM(student_email))=? AND doc_value=? AND business_id=?
-       AND is_deleted=0 AND LOWER(status) NOT IN ('rejected') LIMIT 1`,
-      [normalizeEmail(lead.email), docValueId, lead.business_id],
-    );
-    if (activeVaultDocs?.length) {
-      return res.status(409).json({ success: false, message: `Remove the previous ${docTypeName || "document"} first, then add the new one.` });
-    }
-
-    // A rejected entry for this same application is replaced in place.
     const [existingDocs] = await rawDb.query(
       `SELECT * FROM student_documents 
        WHERE student_id = ? 
-       AND application_id = ? 
+       AND application_id = ?
       AND business_id = ?
        AND doc_value = ? 
        AND LOWER(status) = 'rejected'
        AND is_deleted = 0 
        LIMIT 1`,
-      [lead.id, parseInt(application_id), lead.business_id, docValueId]
+      [lead.id, applicationId, lead.business_id, docValueId]
     );
 
     const existingDoc = existingDocs?.[0];
@@ -619,7 +640,7 @@ export async function uploadDocument(req, res) {
         [
           lead.id,
           lead.email,
-          parseInt(application_id),
+          applicationId,
           lead.business_id,
           docValueId,
           fileUrl,
@@ -640,12 +661,12 @@ export async function uploadDocument(req, res) {
     }
     await rawDb.query(
       "INSERT IGNORE INTO application_document_links (application_id, document_id, attached_by, attached_by_role) VALUES (?, ?, ?, ?)",
-      [parseInt(application_id), documentId, req.user.id, req.user.role || "student"],
+      [applicationId, documentId, req.user.id, req.user.role || "student"],
     );
     await rawDb.query(
       `INSERT INTO document_audit_logs (document_id, student_email, application_id, action, user_id, user_role, details)
        VALUES (?, LOWER(TRIM(?)), ?, 'upload', ?, ?, JSON_OBJECT('documentType', ?))`,
-      [documentId, lead.email, parseInt(application_id), req.user.id, req.user.role || "student", docTypeName || "Document"],
+      [documentId, lead.email, applicationId, req.user.id, req.user.role || "student", docTypeName || "Document"],
     );
 
     // Get the inserted/updated document
@@ -663,13 +684,13 @@ export async function uploadDocument(req, res) {
     await logActivity({
       leadId: lead.id,
       actionType: "document_uploaded",
-      note: `${docTypeName || "Document"} uploaded for application ${application_id}`,
+      note: `${docTypeName || "Document"} uploaded for application ${applicationId}`,
       performedBy: req.user.id,
       performedByRole: req.user.role || "student",
     });
 
     await logApplicationActivity({
-      applicationId: parseInt(application_id),
+      applicationId,
       studentId: app.user_id || lead.user_id,
       actionType: "document_uploaded",
       note: `${docTypeName || "Document"} uploaded`,
@@ -680,11 +701,13 @@ export async function uploadDocument(req, res) {
 
     await notifyDocumentUploaded({
       lead,
-      applicationId: parseInt(application_id),
+      applicationId,
       documentId,
       docType: docTypeName || "Document",
+      collectiveDocIds: processedCollectiveIds || [],
       uploaderRole: req.user.role,
       uploaderName: req.user.name,
+      uploaderId: req.user.id,
     });
 
     res.status(201).json({

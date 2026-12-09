@@ -3,6 +3,7 @@ import rawDb from "../config/db.js";
 import { uploadVaultFile, deleteFile } from "../services/fileUpload.service.js";
 import { logActivity } from "../services/activityLog.service.js";
 import { notifyDocumentUploaded } from "../services/documentNotification.service.js";
+import { logApplicationActivity } from "../services/applicationActivityLog.service.js";
 import { normalizeEmail, validateVaultFile, parseBundlePageRange, matchesDocumentChecklist, canAccessVaultEmail } from "../services/documentVaultRules.js";
 import { businessScope } from "../utils/businessScope.js";
 
@@ -24,7 +25,7 @@ async function getLead(req, email) {
 async function getApplication(req, applicationId) {
   const scope = businessScope(req, "a");
   const [rows] = await rawDb.query(
-    `SELECT a.id, a.user_id, a.lead_id, LOWER(TRIM(COALESCE(l.email, u.email))) AS student_email
+    `SELECT a.id, a.user_id, a.lead_id, a.business_id, LOWER(TRIM(COALESCE(l.email, u.email))) AS student_email
      FROM applications a LEFT JOIN leads l ON l.id = a.lead_id
      LEFT JOIN users u ON u.id = COALESCE(a.user_id, l.user_id)
      WHERE a.id = ? AND a.is_deleted = 0 AND ${scope.sql} LIMIT 1`,
@@ -81,10 +82,22 @@ async function typeIdFor(value, businessId, connection = rawDb) {
   return rows?.[0] || null;
 }
 
-async function findDuplicate(email, docValue, businessId, connection = rawDb) {
+async function findDuplicate(email, docValue, businessId, applicationId = null, connection = rawDb) {
+  const applicationScope = applicationId
+    ? `AND (d.application_id = ? OR EXISTS (
+         SELECT 1 FROM application_document_links adl
+         WHERE adl.application_id = ? AND adl.document_id = d.id
+       ))`
+    : `AND d.application_id IS NULL AND NOT EXISTS (
+         SELECT 1 FROM application_document_links adl WHERE adl.document_id = d.id
+       )`;
+  const params = [email, docValue, Number(businessId)];
+  if (applicationId) params.push(Number(applicationId), Number(applicationId));
   const [rows] = await connection.query(
-    `SELECT id, status FROM student_documents WHERE LOWER(TRIM(student_email)) = ? AND doc_value = ?
-     AND business_id = ? AND is_deleted = 0 AND LOWER(status) NOT IN ('rejected') LIMIT 1 FOR UPDATE`, [email, docValue, Number(businessId)],
+    `SELECT d.id, d.status FROM student_documents d WHERE LOWER(TRIM(d.student_email)) = ? AND d.doc_value = ?
+     AND d.business_id = ? AND d.is_deleted = 0 AND LOWER(d.status) NOT IN ('rejected')
+     ${applicationScope} LIMIT 1 FOR UPDATE`,
+    params,
   );
   return rows?.[0] || null;
 }
@@ -112,7 +125,7 @@ function validStaffShareFile(file, isBundle) {
 }
 
 async function insertVaultRecord({ file, type, pageRange, target, req, storedFile, applicationId = null, connection = rawDb, notes = "", isReceived = false, isCollective = false, collectiveDocIds = [] }) {
-  const duplicate = await findDuplicate(target.email, type.id, target.businessId, connection);
+  const duplicate = await findDuplicate(target.email, type.id, target.businessId, applicationId, connection);
   if (duplicate) {
     const [types] = await rawDb.query("SELECT name FROM config_values WHERE id = ? LIMIT 1", [type.id]);
     const error = new Error(`Remove the previous ${types?.[0]?.name || type.name} first, then add the new one.`);
@@ -157,6 +170,11 @@ export async function listVaultDocuments(req, res) {
            d.student_id=? OR (? > 0 AND d.student_id=?) OR LOWER(TRIM(d.student_email))=?
          )))
          AND (d.student_id=? OR (? > 0 AND d.student_id=?) OR LOWER(TRIM(d.student_email))=?)
+         ${req.documentLead ? `AND d.application_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM application_document_links scoped_adl
+             WHERE scoped_adl.document_id=d.id
+           )` : ""}
        ORDER BY d.created_at DESC`,
       [target.businessId, leadId, leadUserId, leadUserId, target.email,
         leadId, leadUserId, leadUserId, target.email],
@@ -236,7 +254,7 @@ export async function uploadVaultDocuments(req, res) {
     for (const item of fileTypes) {
       const type = await typeIdFor(item.documentType, target.businessId, connection);
       if (!type) throw Object.assign(new Error(`Unknown document type: ${item.documentType || ""}`), { status: 400 });
-      const duplicate = await findDuplicate(target.email, type.id, target.businessId, connection);
+      const duplicate = await findDuplicate(target.email, type.id, target.businessId, applicationId, connection);
       if (duplicate) throw Object.assign(new Error(`Remove the previous ${type.name} first, then add the new one.`), { status: 409 });
       resolvedTypes.push({ type, pageRange: item.pageRange || null });
     }
@@ -254,6 +272,12 @@ export async function uploadVaultDocuments(req, res) {
       if (applicationId) {
         await connection.query("INSERT IGNORE INTO application_document_links (application_id, document_id, attached_by, attached_by_role) VALUES (?, ?, ?, ?)", [applicationId, document.id, req.user.id, req.user.role]);
         await audit({ documentId: document.id, email: target.email, applicationId, action: "attach", req, connection });
+        await logApplicationActivity({
+          applicationId, studentId: target.lead?.user_id,
+          actionType: "document_uploaded", note: `${type.name} uploaded to application`,
+          performedBy: req.user.id, performedByRole: req.user.role, performedByName: req.user.name,
+          metadata: { documentId: Number(document.id), documentTypeId: type.id }, connection,
+        });
       }
       if (sharesSingleFile) document.__stored = stored;
       created.push(document);
@@ -263,14 +287,29 @@ export async function uploadVaultDocuments(req, res) {
     if (target.lead) {
       const summary = isCollective ? `Uploaded one PDF for ${resolvedTypes.map(({ type }) => type.name).join(", ")}` : `Uploaded ${resolvedTypes.map(({ type }) => type.name).join(", ")}`;
       await logActivity({ leadId: target.lead.id, actionType: "document_uploaded", note: `${summary}${notes ? ` — Note: ${notes}` : ""}`, performedBy: req.user.id, performedByRole: req.user.role });
-      await Promise.all(created.map((document) => notifyDocumentUploaded({
-        lead: target.lead,
-        applicationId,
-        documentId: document.id,
-        docType: document.documentType,
-        uploaderRole: req.user.role,
-        uploaderName: req.user.name,
-      })));
+      if (bundleRanges.length || isCollective) {
+        await notifyDocumentUploaded({
+          lead: target.lead,
+          applicationId,
+          documentId: created[0]?.id,
+          documentIds: created.map(({ id }) => id),
+          docType: "document",
+          includedDocTypes: resolvedTypes.map(({ type }) => type.name),
+          uploaderRole: req.user.role,
+          uploaderName: req.user.name,
+          uploaderId: req.user.id,
+        });
+      } else {
+        await Promise.all(created.map((document) => notifyDocumentUploaded({
+          lead: target.lead,
+          applicationId,
+          documentId: document.id,
+          docType: document.documentType,
+          uploaderRole: req.user.role,
+          uploaderName: req.user.name,
+          uploaderId: req.user.id,
+        })));
+      }
     }
     res.status(201).json({ success: true, documents: created });
   } catch (error) {
@@ -298,6 +337,15 @@ export async function deleteVaultDocument(req, res) {
     if (normalizedStatus(document.status) === "verified" && !["admin", "super_admin", "processing_officer"].includes(req.user.role)) return res.status(403).json({ success: false, message: "Verified documents can only be removed by an admin or processing officer." });
     await rawDb.query(`UPDATE student_documents SET is_deleted=1, updated_at=NOW() WHERE id=? AND business_id=?`, [document.id, document.business_id]);
     await audit({ documentId: document.id, email, action: "delete", req, details: { documentTypeId: document.doc_value, fileName: document.original_file_name || document.file_path, note: document.notes || null } });
+    if (document.application_id) {
+      const [applications] = await rawDb.query("SELECT user_id FROM applications WHERE id=? AND is_deleted=0 LIMIT 1", [document.application_id]);
+      await logApplicationActivity({
+        applicationId: document.application_id, studentId: applications?.[0]?.user_id || lead?.user_id,
+        actionType: "document_deleted", note: "Document deleted from application",
+        performedBy: req.user.id, performedByRole: req.user.role, performedByName: req.user.name,
+        metadata: { documentId: Number(document.id), documentTypeId: document.doc_value },
+      });
+    }
     if (lead) await logActivity({ leadId: lead.id, actionType: "document_removed", note: `Removed ${document.original_file_name || "document"}${document.notes ? ` — Note: ${document.notes}` : ""}`, performedBy: req.user.id, performedByRole: req.user.role });
     const [references] = await rawDb.query("SELECT id FROM student_documents WHERE file_path=? AND is_deleted=0 LIMIT 1", [document.file_path]);
     if (!references.length && document.file_path) {
@@ -336,10 +384,11 @@ export async function listAvailableApplicationDocuments(req, res) {
        FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
        WHERE LOWER(TRIM(d.student_email))=? AND d.is_deleted=0
         AND NOT EXISTS (SELECT 1 FROM application_document_links x WHERE x.application_id=? AND x.document_id=d.id)
-        AND (d.application_id IS NULL OR d.application_id<>?)
-       AND ${businessScope(req, "d").sql}
+        AND d.application_id IS NULL
+        AND (d.business_id = ? OR (d.business_id IS NULL AND ? IS NULL))
+        AND ${businessScope(req, "d").sql}
        ORDER BY d.created_at DESC`,
-      [target.email, target.application.id, target.application.id, ...businessScope(req, "d").params],
+      [target.email, target.application.id, target.application.business_id, target.application.business_id, ...businessScope(req, "d").params],
     );
     const [checklist] = await rawDb.query("SELECT name FROM config_values WHERE type='document_type' AND is_deleted=0");
     const required = checklist.map((row) => row.name);
@@ -357,37 +406,63 @@ export async function attachApplicationDocuments(req, res) {
     const target = await authorizedApplication(req, res, req.params.id);
     if (!target) return;
     const documentIds = [...new Set((Array.isArray(req.body.documentIds) ? req.body.documentIds : []).map(Number).filter(Number.isInteger))];
-    const applicationIds = [...new Set([target.application.id, ...(Array.isArray(req.body.alsoApplicationIds) ? req.body.alsoApplicationIds : []).map(Number)].filter(Number.isInteger))];
+    // Only attach profile uploads. Clone the row for this application so
+    // verification/deletion in the application cannot mutate the profile file.
+    const applicationIds = [Number(target.application.id)];
     if (!documentIds.length) return res.status(400).json({ success: false, message: "Select at least one document." });
-    const accessibleApps = [];
-    for (const id of applicationIds) {
-      const appTarget = await authorizedApplication(req, res, id);
-      if (!appTarget) return;
-      if (appTarget.email !== target.email) return res.status(400).json({ success: false, message: "Documents can only be attached to applications for the same student." });
-      accessibleApps.push(appTarget.application);
-    }
     const [docs] = await rawDb.query(
-      `SELECT d.id, d.student_email, d.status, cv.name AS document_type
+      `SELECT d.id, d.student_id, d.student_email, d.application_id, d.business_id, d.doc_value,
+         d.file_path, d.original_file_name, d.mime_type, d.size_bytes, d.status, d.is_received,
+         d.notes, d.is_collective, d.collective_doc_ids, d.uploaded_by, d.uploaded_by_id,
+         d.uploaded_by_role, d.reviewed_by, d.reviewed_at, d.page_range, d.status_history,
+         cv.name AS document_type
        FROM student_documents d LEFT JOIN config_values cv ON cv.id=d.doc_value
        WHERE d.id IN (${documentIds.map(() => "?").join(",")}) AND d.is_deleted=0 AND ${businessScope(req, "d").sql}`,
       [...documentIds, ...businessScope(req, "d").params],
     );
     if (docs.length !== documentIds.length || docs.some((doc) => normalizeEmail(doc.student_email) !== target.email)) return res.status(403).json({ success: false, message: "One or more selected documents do not belong to this student." });
+    if (docs.some((doc) => doc.application_id != null)) return res.status(409).json({ success: false, message: "Only profile documents can be assigned here." });
     await connection.beginTransaction();
     let attachedCount = 0;
-    let newlyAttachedToCurrent = 0;
     const newLinks = [];
-    for (const app of accessibleApps) for (const document of docs) {
-      const [result] = await connection.query(
-        `INSERT IGNORE INTO application_document_links (application_id, document_id, attached_by, attached_by_role) VALUES (?, ?, ?, ?)`,
-        [app.id, document.id, req.user.id, req.user.role],
+    for (const document of docs) {
+      const [existing] = await connection.query(
+        `SELECT id FROM student_documents
+         WHERE student_email=? AND business_id=? AND application_id=? AND doc_value=? AND is_deleted=0
+           AND LOWER(status)<>'rejected' LIMIT 1 FOR UPDATE`,
+        [target.email, target.application.business_id ?? document.business_id, target.application.id, document.doc_value],
       );
-      if (result.affectedRows) {
-        attachedCount += 1;
-        newLinks.push({ applicationId: app.id, document });
-        if (Number(app.id) === Number(target.application.id)) newlyAttachedToCurrent += 1;
-        await audit({ documentId: document.id, email: target.email, applicationId: app.id, action: "attach", req, connection });
-      }
+      if (existing.length) continue;
+      const serializeJson = (value) => value == null ? null : typeof value === "string" ? value : JSON.stringify(value);
+      const [result] = await connection.query(
+        `INSERT INTO student_documents
+          (student_id, student_email, application_id, business_id, doc_value, file_path,
+           original_file_name, mime_type, size_bytes, status, is_received, notes, is_collective,
+           collective_doc_ids, uploaded_by, uploaded_by_id, uploaded_by_role, reviewed_by,
+           reviewed_at, page_range, status_history, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+        [document.student_id, document.student_email, target.application.id, target.application.business_id ?? document.business_id,
+          document.doc_value, document.file_path, document.original_file_name, document.mime_type,
+          document.size_bytes, document.status, document.is_received, document.notes,
+          document.is_collective, serializeJson(document.collective_doc_ids), document.uploaded_by,
+          document.uploaded_by_id, document.uploaded_by_role, document.reviewed_by,
+          document.reviewed_at, document.page_range, serializeJson(document.status_history)],
+      );
+      const applicationDocumentId = result.insertId;
+      await connection.query(
+        `INSERT INTO application_document_links (application_id, document_id, attached_by, attached_by_role) VALUES (?, ?, ?, ?)`,
+        [target.application.id, applicationDocumentId, req.user.id, req.user.role],
+      );
+      attachedCount += 1;
+      const applicationDocument = { ...document, id: applicationDocumentId };
+      newLinks.push({ applicationId: target.application.id, document: applicationDocument });
+      await audit({ documentId: applicationDocumentId, email: target.email, applicationId: target.application.id, action: "attach", req, details: { sourceDocumentId: document.id }, connection });
+      await logApplicationActivity({
+        applicationId: target.application.id, studentId: target.application.user_id || target.lead?.user_id,
+        actionType: "document_attached", note: `${document.document_type || "Document"} attached to application`,
+        performedBy: req.user.id, performedByRole: req.user.role, performedByName: req.user.name,
+        metadata: { documentId: Number(applicationDocumentId), sourceDocumentId: Number(document.id) }, connection,
+      });
     }
     await connection.commit();
     await Promise.all(newLinks.map(({ applicationId, document }) => notifyDocumentUploaded({
@@ -397,8 +472,9 @@ export async function attachApplicationDocuments(req, res) {
       docType: document.document_type || "Document",
       uploaderRole: req.user.role,
       uploaderName: req.user.name,
+      uploaderId: req.user.id,
     })));
-    res.json({ success: true, attachedCount: newlyAttachedToCurrent, totalAttachedCount: attachedCount, applicationIds });
+    res.json({ success: true, attachedCount, totalAttachedCount: attachedCount, applicationIds });
   } catch (error) {
     try { await connection?.rollback(); } catch {}
     console.error("Attach documents error:", error);
@@ -423,10 +499,18 @@ export async function detachApplicationDocuments(req, res) {
       const [result] = await connection.query("DELETE FROM application_document_links WHERE application_id=? AND document_id=?", [target.application.id, doc.id]);
       if (!result.affectedRows) continue;
       detachedCount += 1;
+      // Preserve the legacy fallback for shared rows: when one application is
+      // detached, point the row at any remaining linked application.
       await connection.query(
         `UPDATE student_documents SET application_id=(SELECT MIN(remaining.application_id) FROM application_document_links remaining WHERE remaining.document_id=?)
          WHERE id=? AND application_id=?`, [doc.id, doc.id, target.application.id],
       );
+      await logApplicationActivity({
+        applicationId: target.application.id, studentId: target.application.user_id || target.lead?.user_id,
+        actionType: "document_detached", note: "Document removed from application checklist",
+        performedBy: req.user.id, performedByRole: req.user.role, performedByName: req.user.name,
+        metadata: { documentId: Number(doc.id) }, connection,
+      });
       await audit({ documentId: doc.id, email: target.email, applicationId: target.application.id, action: "detach", req, connection });
     }
     await connection.commit();

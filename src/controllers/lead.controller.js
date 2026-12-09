@@ -188,20 +188,14 @@ for (const field of dateFields) {
 // ✅ FIXED: Use rawDb instead of db for raw queries
 export async function handleLeadEducation(leadId, educationArray, transaction = null) {
   if (!educationArray || !Array.isArray(educationArray)) return;
-
-  // ✅ Use rawDb for direct queries
-  await rawDb.query('DELETE FROM lead_educations WHERE lead_id = ?', [leadId]);
-
-  if (educationArray.length > 0) {
-    for (const edu of educationArray) {
-      // ✅ Changed 'degree' to 'degree_id'
-      await rawDb.query(
-        `INSERT INTO lead_educations (lead_id, degree_id, year_awarded, grades_cgpa, board_university) 
-         VALUES (?, ?, ?, ?, ?)`,
-        [leadId, edu.degree_id || edu.degree, edu.year_awarded, edu.grades_cgpa || null, edu.board_university || null]
-      );
-    }
-  }
+  await rawDb.query("DELETE FROM lead_educations WHERE lead_id = ?", [leadId]);
+  if (!educationArray.length) return;
+  const values = educationArray.map((edu) => [leadId, edu.degree_id || edu.degree, edu.year_awarded, edu.grades_cgpa || null, edu.board_university || null]);
+  const placeholders = values.map(() => "(?, ?, ?, ?, ?)").join(", ");
+  await rawDb.query(
+    `INSERT INTO lead_educations (lead_id, degree_id, year_awarded, grades_cgpa, board_university) VALUES ${placeholders}`,
+    values.flat(),
+  );
 }
 
 async function handleFirstCounselingEntry(lead, actor, tenant) {
@@ -268,6 +262,8 @@ async function handleFirstCounselingEntry(lead, actor, tenant) {
 export async function createLead(req, res) {
   try {
     let sanitizedBody = sanitizeLeadData(req.body);
+    const degreeError = validateNoDuplicateDegrees(req.body.education);
+    if (degreeError) return res.status(400).json({ message: degreeError });
     // Business ownership is taken from the authenticated user. Super Admins
     // must explicitly choose a real business when creating a business-owned lead.
     const requestedBusinessId = sanitizedBody.business_id;
@@ -285,6 +281,7 @@ export async function createLead(req, res) {
     // (req.user), NOT from the request body — so a counsellor can never
     // be bypassed out of their own lead. Only an admin can assign/unassign.
     let counsellorId = null;
+    let processingOfficerId = null;
 
     if (req.user.role === "counsellor") {
       const [counsellorRows] = await rawDb.query(
@@ -295,6 +292,17 @@ export async function createLead(req, res) {
       if (counsellorRows && counsellorRows.length > 0) {
         counsellorId = counsellorRows[0].id;
       }
+    }
+
+    if (req.user.role === "processing_officer") {
+      const [officerRows] = await rawDb.query(
+        "SELECT id FROM processing_officers WHERE user_id = ? AND is_deleted = 0 LIMIT 1",
+        [req.user.id],
+      );
+      if (!officerRows?.length) {
+        return res.status(403).json({ success: false, message: "Processing officer profile not found." });
+      }
+      processingOfficerId = officerRows[0].id;
     }
 
     const data = {
@@ -310,32 +318,43 @@ export async function createLead(req, res) {
         ? Number(sanitizedBody.counsellor_id)
         : null;
     }
-
-    if (data.email) {
-      data.email = data.email.trim().toLowerCase();
-
-      if (data.status === "counseling") await assertStudentEmailAvailable(data.email, businessId);
-
-      const [existingLeadRows] = await rawDb.query("SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? LIMIT 1", [data.email]);
-
-      if (existingLeadRows.length) {
-        return res.status(400).json({ message: "A lead with this email already exists in this tenant." });
-      }
-      const [existingUser] = await rawDb.query("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1", [data.email]);
-      if (existingUser.length) return res.status(400).json({ message: "This email is already used by an account in this tenant." });
+    if (req.user.role === "processing_officer") {
+      // Assignment comes from the authenticated officer profile, never the request body.
+      data.assigned_processing_officer_id = processingOfficerId;
+      data.counsellor_id = null;
     }
 
+    const duplicateChecks = [];
+    if (data.email) {
+      data.email = data.email.trim().toLowerCase();
+      duplicateChecks.push(Promise.all([
+        rawDb.query("SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? LIMIT 1", [data.email]),
+        rawDb.query("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? LIMIT 1", [data.email]),
+        data.status === "counseling" ? assertStudentEmailAvailable(data.email, businessId) : Promise.resolve(null),
+      ]).then(([leadRows, userRows]) => ({ type: "email", leadRows: leadRows[0], userRows: userRows[0] })));
+    }
     if (data.phone) {
       data.phone = data.phone.trim();
-
       const normalizedPhone = data.phone.replace(/\D/g, "");
-      const [existingPhoneLeadRows] = await rawDb.query("SELECT id FROM leads WHERE REGEXP_REPLACE(phone, '[^0-9]', '') = ? LIMIT 1", [normalizedPhone]);
-
-      if (existingPhoneLeadRows.length) {
-        return res.status(400).json({ message: "A lead with this phone number already exists in this tenant." });
+      duplicateChecks.push(Promise.all([
+        rawDb.query("SELECT id FROM leads WHERE REGEXP_REPLACE(phone, '[^0-9]', '') = ? LIMIT 1", [normalizedPhone]),
+        rawDb.query("SELECT id FROM users WHERE identity_phone = ? LIMIT 1", [normalizedPhone]),
+      ]).then(([leadRows, userRows]) => ({ type: "phone", leadRows: leadRows[0], userRows: userRows[0] })));
+    }
+    const duplicateResults = await Promise.all(duplicateChecks);
+    for (const duplicate of duplicateResults) {
+      if (duplicate.leadRows.length) {
+        const message = duplicate.type === "email"
+          ? "A lead with this email already exists in this tenant."
+          : "A lead with this phone number already exists in this tenant.";
+        return res.status(400).json({ message });
       }
-      const [existingUserPhone] = await rawDb.query("SELECT id FROM users WHERE identity_phone = ? LIMIT 1", [normalizedPhone]);
-      if (existingUserPhone.length) return res.status(400).json({ message: "This phone number is already used by an account in this tenant." });
+      if (duplicate.userRows.length) {
+        const message = duplicate.type === "email"
+          ? "This email is already used by an account in this tenant."
+          : "This phone number is already used by an account in this tenant.";
+        return res.status(400).json({ message });
+      }
     }
 
     // Fix: Use english_test_id instead of english_proficiency_test
@@ -361,12 +380,8 @@ export async function createLead(req, res) {
       await handleLeadEducation(lead.id, req.body.education);
     }
 
-    const degreeError = validateNoDuplicateDegrees(req.body.education);
-    if (degreeError) {
-      return res.status(400).json({ message: degreeError });
-    }
 
-    await logActivity({
+    void logActivity({
       leadId: lead.id,
       actionType: "lead_created",
       toValue: lead.status,
@@ -374,7 +389,7 @@ export async function createLead(req, res) {
       performedBy: req.user.id,
       performedByRole: req.user.role,
       performedByName: req.user.name,
-    });
+    }).catch((err) => console.error("Failed to log lead creation:", err));
 
     // ✅ If lead is assigned to a counsellor, send email + notifications
     if (lead.counsellor_id) {
@@ -411,7 +426,7 @@ export async function createLead(req, res) {
             counsellorName: counsellorUser?.name || "Counsellor",
           });
 
-          await storeNotification(
+          void storeNotification(
             counsellorUser.user_id,
             "lead_created",
             `New lead "${lead.name}" has been created and assigned to you.`,
@@ -421,7 +436,7 @@ export async function createLead(req, res) {
               counsellorId: lead.counsellor_id,
               counsellorName: counsellorUser?.name || "Counsellor",
             },
-          );
+          ).catch((err) => console.error("Failed to store lead notification:", err));
         }
       } catch (notifErr) {
         // Never fail the lead creation because a notification could not be stored
@@ -465,11 +480,9 @@ export async function createLead(req, res) {
     if (lead.status === "counseling" && !lead.has_entered_counseling) {
       // Same reasoning as updateStage: the lead is already created successfully
       // at this point — an email failure here must not turn into a 500.
-      try {
-        await handleFirstCounselingEntry(lead, req.user, req.tenant);
-      } catch (setupErr) {
-        console.error("⚠️ handleFirstCounselingEntry failed (lead still created):", setupErr);
-      }
+      void handleFirstCounselingEntry(lead, req.user, req.tenant).catch((setupErr) => {
+        console.error("handleFirstCounselingEntry failed (lead still created):", setupErr);
+      });
     }
 
     res.status(201).json(lead);
@@ -757,32 +770,41 @@ export async function updateLead(req, res) {
     delete sanitizedBody.business_id;
     if (req.user.role === "processing_officer") delete sanitizedBody.counsellor_id;
 
+    const duplicateChecks = [];
     if (sanitizedBody.email) {
       sanitizedBody.email = sanitizedBody.email.trim().toLowerCase();
-
       if (sanitizedBody.email !== lead.email?.trim().toLowerCase()) {
-        const [existingLeads] = await rawDb.query("SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? AND id <> ? LIMIT 1", [sanitizedBody.email, lead.id]);
-        if (existingLeads.length) return res.status(400).json({ message: "A lead with this email already exists in this tenant." });
-        const [existingUser] = await rawDb.query("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND (? IS NULL OR id <> ?) LIMIT 1", [sanitizedBody.email, lead.user_id ?? null, lead.user_id ?? null]);
-        if (existingUser.length) return res.status(400).json({ message: "This email is already used by an account in this tenant." });
+        duplicateChecks.push(Promise.all([
+          rawDb.query("SELECT id FROM leads WHERE LOWER(TRIM(email)) = ? AND id <> ? LIMIT 1", [sanitizedBody.email, lead.id]),
+          rawDb.query("SELECT id FROM users WHERE LOWER(TRIM(email)) = ? AND (? IS NULL OR id <> ?) LIMIT 1", [sanitizedBody.email, lead.user_id ?? null, lead.user_id ?? null]),
+        ]).then(([leadRows, userRows]) => ({ type: "email", leadRows: leadRows[0], userRows: userRows[0] })));
+      }
+    }
+    if (sanitizedBody.phone) {
+      sanitizedBody.phone = sanitizedBody.phone.trim();
+      if (sanitizedBody.phone !== lead.phone?.trim()) {
+        const normalizedPhone = sanitizedBody.phone.replace(/\D/g, "");
+        duplicateChecks.push(Promise.all([
+          rawDb.query("SELECT id FROM leads WHERE REGEXP_REPLACE(phone, '[^0-9]', '') = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [normalizedPhone, lead.id]),
+          rawDb.query("SELECT id FROM users WHERE identity_phone = ? AND (? IS NULL OR id <> ?) LIMIT 1", [normalizedPhone, lead.user_id ?? null, lead.user_id ?? null]),
+        ]).then(([leadRows, userRows]) => ({ type: "phone", leadRows: leadRows[0], userRows: userRows[0] })));
+      }
+    }
+    const duplicateResults = await Promise.all(duplicateChecks);
+    for (const duplicate of duplicateResults) {
+      if (duplicate.leadRows.length) {
+        const message = duplicate.type === "email" ? "A lead with this email already exists in this tenant." : "A lead with this phone number already exists in this tenant.";
+        return res.status(400).json({ message });
+      }
+      if (duplicate.userRows.length) {
+        const message = duplicate.type === "email" ? "This email is already used by an account in this tenant." : "This phone number is already used by an account in this tenant.";
+        return res.status(400).json({ message });
       }
     }
 
     const degreeError = validateNoDuplicateDegrees(req.body.education);
     if (degreeError) {
       return res.status(400).json({ message: degreeError });
-    }
-
-    if (sanitizedBody.phone) {
-      sanitizedBody.phone = sanitizedBody.phone.trim();
-
-      if (sanitizedBody.phone !== lead.phone?.trim()) {
-        const normalizedPhone = sanitizedBody.phone.replace(/\D/g, "");
-        const [existingPhoneLeads] = await rawDb.query("SELECT id FROM leads WHERE REGEXP_REPLACE(phone, '[^0-9]', '') = ? AND id <> ? AND is_deleted = 0 LIMIT 1", [normalizedPhone, lead.id]);
-        if (existingPhoneLeads.length) return res.status(400).json({ message: "A lead with this phone number already exists in this tenant." });
-        const [existingUserPhone] = await rawDb.query("SELECT id FROM users WHERE identity_phone = ? AND (? IS NULL OR id <> ?) LIMIT 1", [normalizedPhone, lead.user_id ?? null, lead.user_id ?? null]);
-        if (existingUserPhone.length) return res.status(400).json({ message: "This phone number is already used by an account in this tenant." });
-      }
     }
 
     const fields = [
@@ -848,37 +870,35 @@ export async function updateLead(req, res) {
 
 
 
-    await Lead.update(updateData, { where: { id: lead.id } });
-
+    const requiredWrites = [Lead.update(updateData, { where: { id: lead.id } })];
     if (req.body.education !== undefined) {
-      await handleLeadEducation(lead.id, req.body.education);
+      requiredWrites.push(handleLeadEducation(lead.id, req.body.education));
       changes.push("Education entries updated");
     }
+    await Promise.all(requiredWrites);
 
-    await logActivity({
+    void logActivity({
       leadId: lead.id,
       actionType: "lead_updated",
-      note: changes.length > 0 ? `Updated — ${changes.join(" · ")}` : "Lead details updated",
+      note: changes.length > 0 ? `Updated: ${changes.join("; ")}` : "Lead details updated",
       performedBy: req.user.id,
       performedByRole: req.user.role,
       performedByName: req.user.name,
-    });
+    }).catch((err) => console.error("Failed to log lead update:", err));
 
     if (changes.length > 0) {
-      await notifyLeadCounsellor(lead, req.user, {
+      void notifyLeadCounsellor(lead, req.user, {
         type: "lead_info_updated",
         message: `${req.user.name || "Someone"} updated lead "${lead.name}"'s information.`,
-        note: changes.join(" · "),
+        note: changes.join("; "),
         emailSubjectLabel: `Lead: ${lead.name}`,
       });
     }
 
-    const updatedLead = await findLeadForUser(req, lead.id);
-    // ✅ Use rawDb for education
-    const education = await rawDb.query(
-      'SELECT * FROM lead_educations WHERE lead_id = ?',
-      [lead.id]
-    );
+    const [updatedLead, education] = await Promise.all([
+      findLeadForUser(req, lead.id),
+      rawDb.query('SELECT * FROM lead_educations WHERE lead_id = ?', [lead.id]),
+    ]);
     updatedLead.education = education;
 
     res.json(updatedLead);
@@ -945,10 +965,20 @@ export async function assignCounsellor(req, res) {
     });
 
     if (counsellor?.email) {
-      await sendLeadAssignmentEmail({
+      // Do not hold the assignment response open while an external mail
+      // provider connects and sends. Assignment is already committed, so email
+      // delivery can safely finish in the background.
+      void sendLeadAssignmentEmail({
         counsellorEmail: counsellor.email,
         counsellorName: counsellor.name,
         lead,
+      }).catch((emailError) => {
+        // A mail failure must not undo or delay an already-saved assignment.
+        console.error("⚠️ Lead assigned, but assignment email could not be sent:", {
+          leadId: lead.id,
+          counsellorId: newCounsellorId,
+          message: emailError?.message || "Email provider request failed",
+        });
       });
     }
 
@@ -979,7 +1009,7 @@ export async function assignCounsellor(req, res) {
 
     return res.status(200).json({
       success: true,
-      message: "Counsellor assignment updated and email sent successfully.",
+      message: "Counsellor assignment updated successfully. Email notification is being sent.",
       data: {
         lead_id: lead.id,
         counsellor_id: newCounsellorId,

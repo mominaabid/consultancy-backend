@@ -5,7 +5,7 @@ export async function listCalendarActivities(req, res) {
     const { month } = req.query;
     const monthStart = /^\d{4}-\d{2}$/.test(month || "") ? `${month}-01` : new Date().toISOString().slice(0, 7) + "-01";
     const isGlobalAdmin = req.user.role === "super_admin" && req.user.businessId == null;
-    const isBusinessAdmin = req.user.role === "admin";
+    const isBusinessAdmin = req.user.role === "admin" || req.user.role === "super_admin";
     const scope = isGlobalAdmin ? "" : " AND business_id = ?";
     const creatorScope = isGlobalAdmin || isBusinessAdmin ? "" : " AND created_by = ?";
     const params = [monthStart, monthStart, ...(isGlobalAdmin ? [] : [req.user.businessId]), ...(creatorScope ? [req.user.id] : [])];
@@ -31,7 +31,7 @@ export async function updateCalendarActivityCompletion(req, res) {
     }
 
     const isGlobalAdmin = req.user.role === "super_admin" && req.user.businessId == null;
-    const isBusinessAdmin = req.user.role === "admin";
+    const isBusinessAdmin = req.user.role === "admin" || req.user.role === "super_admin";
     const scope = isGlobalAdmin ? "" : " AND business_id = ?";
     const creatorScope = isGlobalAdmin || isBusinessAdmin ? "" : " AND created_by = ?";
     const params = [id, ...(isGlobalAdmin ? [] : [req.user.businessId]), ...(creatorScope ? [req.user.id] : [])];
