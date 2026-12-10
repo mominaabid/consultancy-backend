@@ -15,7 +15,6 @@ import {
   getStudentsWithApplications,
   verifyDocument,
   rejectDocument,
-  toggleReceivedStatus,
 } from "../../controllers/student/document.controller.js";
 
 const router = express.Router();
@@ -96,15 +95,6 @@ router.put(
   "/counsellor/documents/:id/reject",
   role("counsellor", "admin"),
   rejectDocument
-);
-
-// ============================================
-// ✅ ADMIN ROUTES (For Received Checkbox)
-// ============================================
-router.put(
-  "/admin/documents/:id/toggle-received",
-  role("admin"),
-  toggleReceivedStatus
 );
 
 // ============================================

@@ -606,7 +606,7 @@ export const createApplication = async (req, res) => {
     const { user_id, consultancy_fee, new_student, ...applicationData } = req.body;
 
     const requesterId = req.user?.id;
-    const isAdmin = req.user?.role === "admin";
+    const isAdmin = ["admin", "super_admin"].includes(req.user?.role);
 
     const leadAttributes = [
       "id",
@@ -965,12 +965,67 @@ export const createApplication = async (req, res) => {
           created_at: new Date().toISOString(),
         },
       );
+
+      // Notify the staff assigned to this student/application so each creator
+      // path (admin, super admin, counsellor, or processing officer) reaches
+      // the same assigned team in app notifications.
+      const assignedUserIds = new Set();
+      if (lead.counsellor_id) {
+        const [counsellors] = await rawDb.query(
+          "SELECT user_id FROM counsellors WHERE id = ? AND is_deleted = 0 LIMIT 1",
+          [lead.counsellor_id],
+        );
+        if (counsellors?.[0]?.user_id) assignedUserIds.add(String(counsellors[0].user_id));
+      }
+      const assignedOfficerId = application.processing_officer_id || lead.assigned_processing_officer_id;
+      if (assignedOfficerId) {
+        const [officers] = await rawDb.query(
+          "SELECT user_id FROM processing_officers WHERE id = ? AND is_deleted = 0 LIMIT 1",
+          [assignedOfficerId],
+        );
+        if (officers?.[0]?.user_id) assignedUserIds.add(String(officers[0].user_id));
+      }
+
+      assignedUserIds.delete(String(requesterId));
+      assignedUserIds.delete(String(student.id));
+      const assignmentMessage = `New application created for ${lead.name} at ${universityName} (${finalCourseName}).`;
+      const assignmentMetadata = {
+        applicationId: application.id,
+        studentId: lead.id,
+        studentName: lead.name,
+        university: universityName,
+        course: finalCourseName,
+        createdBy: requesterId,
+        createdByRole: req.user.role,
+      };
+      await Promise.all([...assignedUserIds].map(async (assignedUserId) => {
+        try {
+          const notification = await storeNotification(
+            assignedUserId,
+            "application_created",
+            assignmentMessage,
+            assignmentMetadata,
+          );
+          sseManager.sendToUser(assignedUserId, {
+            id: notification.id,
+            type: "application_created",
+            applicationId: application.id,
+            message: assignmentMessage,
+            metadata: assignmentMetadata,
+            timestamp: new Date().toISOString(),
+          });
+        } catch (assignmentError) {
+          console.error(`Failed to notify assigned user ${assignedUserId} about application creation:`, assignmentError);
+        }
+      }));
+
       const admins = await User.findAll({
-        where: { role: "admin", is_active: true },
+        where: { role: { [Op.in]: ["admin", "super_admin"] }, is_active: true },
         attributes: ["id"],
       });
 
       for (const admin of admins) {
+        if (String(admin.id) === String(requesterId)) continue;
         const adminMessage = `${req.user.name} added an application for student ${lead.name} to ${universityName} (${finalCourseName}).`;
         const adminNotification = await storeNotification(
           admin.id,

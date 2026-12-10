@@ -3,9 +3,7 @@ import { deleteFile, uploadVaultFile } from "../../services/fileUpload.service.j
 import { validateVaultFile } from "../../services/documentVaultRules.js";
 import { logActivity } from "../../services/activityLog.service.js";
 import { logApplicationActivity } from "../../services/applicationActivityLog.service.js";
-import sseManager from "../../utils/sseManager.js";
-import { storeNotification } from "../../utils/notificationHelper.js";
-import { notifyDocumentUploaded } from "../../services/documentNotification.service.js";
+import { broadcastDocumentChanged, notifyDocumentReviewed, notifyDocumentUploaded } from "../../services/documentNotification.service.js";
 import { businessScope } from "../../utils/businessScope.js";
 import rawDb from "../../config/db.js";
 const { Document, Lead, User, Application } = db;
@@ -305,32 +303,8 @@ export async function verifyDocument(req, res) {
     }
 
     // ✅ Send notification
-    if (lead && lead.user_id) {
-      const [docTypeRows] = await rawDb.query(
-        'SELECT name FROM config_values WHERE id = ? AND type = "document_type" AND is_deleted = 0 LIMIT 1',
-        [document.doc_value]
-      );
-      const docTypeName = docTypeRows?.[0]?.name || "document";
-      const docTypeLabel = String(docTypeName)
-        .replace(/_/g, " ")
-        .replace(/\b\w/g, (l) => l.toUpperCase());
-
-      const message = `Your document (${docTypeLabel}) has been verified.`;
-      const notification = String(lead.user_id) === String(req.user.id) ? null : await storeNotification(
-        lead.user_id, "document_verified", message,
-        { documentId: parseInt(documentId), applicationId: document.application_id, docType: docTypeName, reviewerId: req.user.id },
-      );
-      if (notification) sseManager.sendToUser(lead.user_id, {
-        id: notification.id,
-        type: "document_verified",
-        documentId: parseInt(documentId),
-        applicationId: document.application_id,
-        leadId: lead.id,
-        message,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
+    await notifyDocumentReviewed({ lead, leadId: lead?.id, applicationId: document.application_id, documentId, documentTypeId: document.doc_value, status: "verified", reason: null, reviewerId: req.user.id, reviewerName: req.user.name || req.user.full_name || req.user.role, reviewerRole: req.user.role });
+    broadcastDocumentChanged({ documentId, leadId: lead?.id, applicationId: document.application_id, action: "verified" });
     res.json({ success: true, message: "Document verified successfully" });
   } catch (error) {
     console.error(error);
@@ -381,32 +355,8 @@ export async function rejectDocument(req, res) {
     }
 
     // ✅ Send notification
-    if (lead && lead.user_id) {
-      const [docTypeRows] = await rawDb.query(
-        'SELECT name FROM config_values WHERE id = ? AND type = "document_type" AND is_deleted = 0 LIMIT 1',
-        [document.doc_value]
-      );
-      const docTypeName = docTypeRows?.[0]?.name || "document";
-      const docTypeLabel = String(docTypeName)
-        .replace(/_/g, " ")
-        .replace(/\b\w/g, (l) => l.toUpperCase());
-
-      const message = `Your document (${docTypeLabel}) was rejected. Reason: ${reason || "No reason provided"}`;
-      const notification = String(lead.user_id) === String(req.user.id) ? null : await storeNotification(
-        lead.user_id, "document_rejected", message,
-        { documentId: parseInt(documentId), applicationId: document.application_id, docType: docTypeName, rejectionReason: reason || null, reviewerId: req.user.id },
-      );
-      if (notification) sseManager.sendToUser(lead.user_id, {
-        id: notification.id,
-        type: "document_rejected",
-        documentId: parseInt(documentId),
-        applicationId: document.application_id,
-        leadId: lead.id,
-        message,
-        timestamp: new Date().toISOString(),
-      });
-    }
-
+    await notifyDocumentReviewed({ lead, leadId: lead?.id, applicationId: document.application_id, documentId, documentTypeId: document.doc_value, status: "rejected", reason: reason, reviewerId: req.user.id, reviewerName: req.user.name || req.user.full_name || req.user.role, reviewerRole: req.user.role });
+    broadcastDocumentChanged({ documentId, leadId: lead?.id, applicationId: document.application_id, action: "rejected" });
     res.json({ success: true, message: "Document rejected successfully" });
   } catch (error) {
     console.error(error);

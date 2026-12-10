@@ -2,7 +2,7 @@ import crypto from "crypto";
 import rawDb from "../config/db.js";
 import { uploadVaultFile, deleteFile } from "../services/fileUpload.service.js";
 import { logActivity } from "../services/activityLog.service.js";
-import { notifyDocumentUploaded } from "../services/documentNotification.service.js";
+import { broadcastDocumentChanged, notifyDocumentUploaded } from "../services/documentNotification.service.js";
 import { logApplicationActivity } from "../services/applicationActivityLog.service.js";
 import { normalizeEmail, validateVaultFile, parseBundlePageRange, matchesDocumentChecklist, canAccessVaultEmail } from "../services/documentVaultRules.js";
 import { businessScope } from "../utils/businessScope.js";
@@ -158,7 +158,7 @@ export async function listVaultDocuments(req, res) {
     if (!target) return;
     const leadId = Number(target.lead?.id || 0);
     const leadUserId = Number(target.lead?.user_id || 0);
-    const [rows] = await rawDb.query(`SELECT d.id, d.student_email, d.student_id, d.doc_value AS document_type_id, cv.name AS document_type,
+    const [rows] = await rawDb.query(`SELECT d.id, d.student_email, d.student_id, d.application_id, d.doc_value AS document_type_id, cv.name AS document_type,
         d.file_path AS storage_path, d.file_path, d.original_file_name, d.mime_type, d.size_bytes, d.status, d.notes,
       d.is_received, d.is_collective, d.collective_doc_ids, d.status_history,
         d.rejection_reason, d.uploaded_by_id AS uploaded_by, COALESCE(d.uploaded_by_role,d.uploaded_by) AS uploaded_by_role,
@@ -352,6 +352,7 @@ export async function deleteVaultDocument(req, res) {
       const fileKey = document.file_path.split("/uploads/documents/")[1];
       if (fileKey) await deleteFile(fileKey);
     }
+    broadcastDocumentChanged({ documentId: document.id, leadId: lead?.id, applicationId: document.application_id, action: "deleted" });
     res.json({ success: true, message: "Document removed." });
   } catch (error) {
     console.error("Delete vault document error:", error);
@@ -514,6 +515,7 @@ export async function detachApplicationDocuments(req, res) {
       await audit({ documentId: doc.id, email: target.email, applicationId: target.application.id, action: "detach", req, connection });
     }
     await connection.commit();
+    if (detachedCount) broadcastDocumentChanged({ leadId: target.lead?.id, applicationId: target.application.id, action: "detached" });
     res.json({ success: true, detachedCount });
   } catch (error) {
     try { await connection?.rollback(); } catch {}

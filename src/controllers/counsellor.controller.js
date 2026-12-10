@@ -154,30 +154,36 @@ export async function createCounsellor(req, res) {
 
     const setupLink = `${process.env.FRONTEND_URL}/counsellor/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${token}`;
 
-    // ✅ Send email
-    await sendCounsellorPasswordSetupEmail({
+    // Don't keep staff creation waiting on the email provider. The user and
+    // counsellor records are already persisted, so deliver the setup email in
+    // the background and report failures through server logs.
+    void sendCounsellorPasswordSetupEmail({
       name,
       email,
       companyName: req.tenant.name,
       companyCode: req.tenant.code,
       setupLink,
+    }).catch((emailError) => {
+      console.error("Failed to send counsellor setup email:", emailError);
     });
 
     if (req.user) {
-      await logActivity({
+      void logActivity({
         leadId: null,
         actionType: "counsellor_created",
         toValue: email,
-        note: `New counsellor "${name}" (${email}) created. Setup email sent.`,
+        note: `New counsellor "${name}" (${email}) created. Setup email queued.`,
         performedBy: req.user.id,
         performedByRole: req.user.role,
         performedByName: req.user.name,
+      }).catch((activityError) => {
+        console.error("Failed to log counsellor creation:", activityError);
       });
     }
 
     return res.status(201).json({
       success: true,
-      message: "Counsellor created successfully. Setup email sent.",
+      message: "Counsellor created successfully. Setup email is being sent.",
       data: counsellor,
     });
   } catch (error) {

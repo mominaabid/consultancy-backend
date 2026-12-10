@@ -5,7 +5,7 @@ import { uploadVaultFile, deleteFile } from "../../services/fileUpload.service.j
 import { validateVaultFile, normalizeEmail } from "../../services/documentVaultRules.js";
 import { logActivity } from "../../services/activityLog.service.js";
 import { logApplicationActivity } from "../../services/applicationActivityLog.service.js";
-import { notifyDocumentUploaded } from "../../services/documentNotification.service.js";
+import { broadcastDocumentChanged, notifyDocumentReviewed, notifyDocumentUploaded } from "../../services/documentNotification.service.js";
 
 const ALLOWED_MIMES = [
   "image/jpeg",
@@ -261,6 +261,9 @@ export async function verifyDocument(req, res) {
       });
     }
 
+    await notifyDocumentReviewed({ leadId: docRows[0].student_id, applicationId: docRows[0].application_id, documentId: id, documentTypeId: docRows[0].doc_value, status: "verified", reviewerId: req.user.id, reviewerName: req.user.name || req.user.full_name || req.user.role, reviewerRole: req.user.role });
+    broadcastDocumentChanged({ documentId: id, leadId: docRows[0].student_id, applicationId: docRows[0].application_id, action: "verified" });
+
     res.json({
       success: true,
       message: "Document verified successfully",
@@ -329,6 +332,9 @@ export async function rejectDocument(req, res) {
       });
     }
 
+    await notifyDocumentReviewed({ leadId: docRows[0].student_id, applicationId: docRows[0].application_id, documentId: id, documentTypeId: docRows[0].doc_value, status: "rejected", reason, reviewerId: req.user.id, reviewerName: req.user.name || req.user.full_name || req.user.role, reviewerRole: req.user.role });
+    broadcastDocumentChanged({ documentId: id, leadId: docRows[0].student_id, applicationId: docRows[0].application_id, action: "rejected" });
+
     res.json({
       success: true,
       message: "Document rejected successfully",
@@ -373,11 +379,10 @@ export async function toggleReceivedStatus(req, res) {
     // Update received status
     await rawDb.query(
       `UPDATE student_documents 
-       SET is_received = ?, 
-           status = ?,
+       SET is_received = ?,
            updated_at = NOW()
        WHERE id = ?`,
-      [is_received ? 1 : 0, is_received ? "verified" : "pending", id]
+      [is_received ? 1 : 0, id]
     );
 
     // Get updated document with doc_type name
@@ -391,6 +396,8 @@ export async function toggleReceivedStatus(req, res) {
        WHERE d.id = ?`,
       [id]
     );
+
+    broadcastDocumentChanged({ documentId: id, leadId: docRows[0].student_id, applicationId: docRows[0].application_id, action: "received_status_changed" });
 
     res.json({
       success: true,
@@ -875,6 +882,8 @@ export async function deleteDocument(req, res) {
         performedByName: req.user.name,
       });
     }
+
+    broadcastDocumentChanged({ documentId: document.id, leadId: lead.id, applicationId: document.application_id, action: "deleted" });
 
     res.json({ success: true, message: "Document deleted successfully" });
   } catch (error) {

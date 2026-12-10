@@ -1,6 +1,7 @@
 import express from "express";
 import multer from "multer";
 import auth from "../middleware/auth.middleware.js";
+import role from "../middleware/role.middleware.js";
 import { runWithTenant } from "../config/tenantContext.js";
 import {
   attachApplicationDocuments,
@@ -11,6 +12,7 @@ import {
   listVaultDocuments,
   uploadVaultDocuments,
 } from "../controllers/documentVault.controller.js";
+import { toggleReceivedStatus } from "../controllers/student/document.controller.js";
 
 const router = express.Router();
 const upload = multer({
@@ -54,6 +56,7 @@ router.post("/leads/:id/documents", auth, uploadFields, uploadAdapter, async (re
   } catch (error) { next(error); }
 }, uploadVaultDocuments);
 router.delete("/documents/:id", auth, deleteVaultDocument);
+router.put("/admin/documents/:id/toggle-received", auth, role("admin"), toggleReceivedStatus);
 router.get("/applications/:id/available-documents", auth, listAvailableApplicationDocuments);
 router.post("/applications/:id/documents/attach", auth, express.json(), attachApplicationDocuments);
 router.post("/applications/:id/documents/detach", auth, express.json(), detachApplicationDocuments);

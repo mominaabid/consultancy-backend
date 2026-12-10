@@ -101,23 +101,30 @@ export async function createProcessingOfficer(req, res) {
 
     const setupLink = `${process.env.FRONTEND_URL}/processingOfficer/setup-password?companyCode=${encodeURIComponent(req.tenant.code)}&token=${token}`;
 
-    await sendProcessingOfficerPasswordSetupEmail({ name, email, companyName: req.tenant.name, companyCode: req.tenant.code, setupLink });
+    // Return as soon as the officer records are saved; email delivery can be
+    // slow and should not block the create request.
+    void sendProcessingOfficerPasswordSetupEmail({ name, email, companyName: req.tenant.name, companyCode: req.tenant.code, setupLink })
+      .catch((emailError) => {
+        console.error("Failed to send processing officer setup email:", emailError);
+      });
 
     if (req.user) {
-      await logActivity({
+      void logActivity({
         leadId: null,
         actionType: "processing_officer_created",
         toValue: email,
-        note: `New processing officer "${name}" (${email}) created. Setup email sent.`,
+        note: `New processing officer "${name}" (${email}) created. Setup email queued.`,
         performedBy: req.user.id,
         performedByRole: req.user.role,
         performedByName: req.user.name,
+      }).catch((activityError) => {
+        console.error("Failed to log processing officer creation:", activityError);
       });
     }
 
     return res.status(201).json({
       success: true,
-      message: "Processing officer created successfully. Setup email sent.",
+      message: "Processing officer created successfully. Setup email is being sent.",
       data: officer,
     });
   } catch (error) {
