@@ -18,6 +18,7 @@ let googleClient;
 let pineconeClient;
 let validatedPineconeIndex;
 let validatedPineconeIndexName;
+let validatedPineconeSchemaFields;
 let validatedPineconeAt = 0;
 export function getChatbotConfig(env = process.env) {
   const missing = ["GEMINI_API_KEY", "PINECONE_API_KEY", "PINECONE_INDEX"].filter((key) => !env[key]);
@@ -144,22 +145,83 @@ async function ensureSyncTable() {
 
 async function assertIndex() {
   const { pinecone, config } = getClients();
-  if (validatedPineconeIndex && validatedPineconeIndexName === config.indexName && Date.now() - validatedPineconeAt < 60_000) return validatedPineconeIndex;
+  if (validatedPineconeIndex && validatedPineconeIndexName === config.indexName && Date.now() - validatedPineconeAt < 60_000) {
+    const tenant = getTenantContext();
+    if (!tenant?.id) throw new Error("Tenant context is required for chatbot index operations");
+    const namespace = `tenant-${tenant.id}`;
+    return {
+      namespace: validatedPineconeIndex.namespace(namespace),
+      isDocumentSchema: Object.keys(validatedPineconeSchemaFields || {}).some((field) => !["_values", "_sparse_values"].includes(field)),
+      schemaFields: validatedPineconeSchemaFields || {},
+    };
+  }
   const description = await pinecone.describeIndex(config.indexName);
-  const vectorField = description.schema?.fields?._values;
-  const dimension = description.dimension ?? vectorField?.dimension;
-  const metric = description.metric ?? vectorField?.metric;
-  if (dimension !== config.dimensions) {
+  const schemaFields = description.schema?.fields || {};
+  const denseVectorField = Object.values(schemaFields).find((field) => field?.type === "dense_vector");
+  const integratedEmbeddingField = Object.entries(schemaFields).find(([, field]) => field?.type === "string" && field?.embed);
+  const dimension = description.dimension ?? denseVectorField?.dimension;
+  const metric = description.metric ?? denseVectorField?.metric;
+  if (!integratedEmbeddingField && dimension !== config.dimensions) {
     throw new Error(`Pinecone index '${config.indexName}' has dimension ${dimension ?? "unknown"}; configured embeddings are ${config.dimensions}. Create a new Pinecone cosine dense-vector index with dimension ${config.dimensions}.`);
   }
   if (metric && metric !== "cosine") throw new Error(`Pinecone index '${config.indexName}' uses metric '${metric}'; create a cosine index for this chatbot.`);
   validatedPineconeIndex = pinecone.index(config.indexName);
   validatedPineconeIndexName = config.indexName;
+  validatedPineconeSchemaFields = schemaFields;
   validatedPineconeAt = Date.now();
   const tenant = getTenantContext();
   if (!tenant?.id) throw new Error("Tenant context is required for chatbot index operations");
   // Keep each company's vectors in its own namespace within the shared index.
-  return validatedPineconeIndex.namespace(`tenant-${tenant.id}`);
+  const namespace = `tenant-${tenant.id}`;
+  const isDocumentSchema = Object.keys(schemaFields).some((field) => !["_values", "_sparse_values"].includes(field));
+  return {
+    namespace: validatedPineconeIndex.namespace(namespace),
+    isDocumentSchema,
+    schemaFields,
+  };
+}
+
+function getDocumentSearchFields(schemaFields) {
+  const denseVector = Object.entries(schemaFields).find(([, field]) => field?.type === "dense_vector");
+  const integratedEmbedding = Object.entries(schemaFields).find(([, field]) => field?.type === "string" && field?.embed);
+  return { denseVectorName: denseVector?.[0], integratedEmbeddingName: integratedEmbedding?.[0] };
+}
+
+function toPineconeDocument(record, schemaFields) {
+  const { denseVectorName, integratedEmbeddingName } = getDocumentSearchFields(schemaFields);
+  if (!denseVectorName && !integratedEmbeddingName) {
+    throw new Error("The Pinecone document schema needs a dense_vector field or an integrated embedding field for chatbot search.");
+  }
+  const document = { _id: record.id, ...record.metadata };
+  if (denseVectorName) document[denseVectorName] = record.values;
+  if (integratedEmbeddingName) document[integratedEmbeddingName] = record.metadata.content;
+  return document;
+}
+
+async function upsertIndexRecords(index, records, isDocumentSchema, schemaFields) {
+  if (!records.length) return;
+  if (!isDocumentSchema) {
+    await index.namespace.upsert({ records });
+    return;
+  }
+  const documents = records.map((record) => toPineconeDocument(record, schemaFields));
+  // Documents API caps integrated-embedding writes at 96 records per request.
+  for (let i = 0; i < documents.length; i += 96) {
+    await index.namespace.documents.upsert({ documents: documents.slice(i, i + 96) });
+  }
+}
+
+async function deleteIndexRecords(index, ids) {
+  if (!ids.length) return;
+  if (index.isDocumentSchema) {
+    for (let i = 0; i < ids.length; i += 1000) {
+      await index.namespace.documents.delete({ ids: ids.slice(i, i + 1000) });
+    }
+    return;
+  }
+  for (let i = 0; i < ids.length; i += 1000) {
+    await index.namespace.deleteMany({ ids: ids.slice(i, i + 1000) });
+  }
 }
 
 function getIndexingLockName() {
@@ -220,10 +282,12 @@ export async function initializePineconeIndex() {
   const pinecone = getPineconeClient();
   try {
     const existing = await pinecone.describeIndex(config.indexName);
-    const field = existing.schema?.fields?._values;
-    const dimensions = existing.dimension ?? field?.dimension;
-    const metric = existing.metric ?? field?.metric;
-    if (dimensions !== config.dimensions || metric !== "cosine") {
+    const schemaFields = existing.schema?.fields || {};
+    const vectorField = Object.values(schemaFields).find((field) => field?.type === "dense_vector");
+    const integratedEmbedding = Object.values(schemaFields).some((field) => field?.type === "string" && field?.embed);
+    const dimensions = existing.dimension ?? vectorField?.dimension;
+    const metric = existing.metric ?? vectorField?.metric;
+    if ((!integratedEmbedding && dimensions !== config.dimensions) || (metric && metric !== "cosine")) {
       const error = new Error(`Index '${config.indexName}' already exists with ${dimensions ?? "unknown"} dimensions and ${metric ?? "unknown"} metric. It was left unchanged; configure a compatible index name and settings.`);
       error.statusCode = 409;
       throw error;
@@ -355,10 +419,12 @@ export async function getChatbotManagementStatus() {
       const description = await pinecone.describeIndex(config.indexName);
       response.pinecone.connected = true;
       response.pinecone.exists = true;
-      const field = description.schema?.fields?._values;
-      response.pinecone.dimensions = description.dimension ?? field?.dimension ?? null;
-      response.pinecone.metric = description.metric ?? field?.metric ?? null;
-      response.pinecone.compatible = response.pinecone.dimensions === config.dimensions && response.pinecone.metric === "cosine";
+      const schemaFields = description.schema?.fields || {};
+      const vectorField = Object.values(schemaFields).find((field) => field?.type === "dense_vector");
+      const integratedEmbedding = Object.values(schemaFields).some((field) => field?.type === "string" && field?.embed);
+      response.pinecone.dimensions = description.dimension ?? vectorField?.dimension ?? null;
+      response.pinecone.metric = description.metric ?? vectorField?.metric ?? null;
+      response.pinecone.compatible = (integratedEmbedding || response.pinecone.dimensions === config.dimensions) && (!response.pinecone.metric || response.pinecone.metric === "cosine");
       const tenant = getTenantContext();
       if (!tenant?.id) throw new Error("Tenant context is required for chatbot status");
       const stats = await pinecone.index(config.indexName).namespace(`tenant-${tenant.id}`).describeIndexStats();
@@ -420,13 +486,14 @@ export async function syncPublicKnowledge({ onProgress } = {}) {
       // Existing hashes are durable checkpoints. A restarted full run skips records
       // that already made it to Pinecone and were committed to the sync state table.
       if (known.get(id) === hash) continue;
-      const values = await embed(chunks[i], "RETRIEVAL_DOCUMENT", record.title);
-      embeddingsSucceeded += 1;
+      const { integratedEmbeddingName } = getDocumentSearchFields(index.schemaFields);
+      const values = integratedEmbeddingName ? undefined : await embed(chunks[i], "RETRIEVAL_DOCUMENT", record.title);
+      if (!integratedEmbeddingName) embeddingsSucceeded += 1;
       recordUpserts.push({ id, values, metadata: { sourceId: String(record.sourceId), sourceTable: record.sourceTable, title: record.title, country: record.country, university: record.university, program: record.program, chunkIndex: i, content: chunks[i] } });
     }
     // Upload before recording checkpoint state. Pinecone upsert is idempotent because
     // vector IDs are deterministic; an interrupted run can safely repeat this record.
-    for (let i = 0; i < recordUpserts.length; i += 100) await index.upsert({ records: recordUpserts.slice(i, i + 100) });
+    await upsertIndexRecords(index, recordUpserts, index.isDocumentSchema, index.schemaFields);
     if (recordStates.length) {
       const connection = await db.getConnection();
       try {
@@ -443,7 +510,7 @@ export async function syncPublicKnowledge({ onProgress } = {}) {
   }
 
   const obsolete = knownRows.map((row) => row.vector_id).filter((id) => !desired.has(id));
-  for (let i = 0; i < obsolete.length; i += 1000) await index.deleteMany({ ids: obsolete.slice(i, i + 1000) });
+  await deleteIndexRecords(index, obsolete);
 
   if (obsolete.length) {
     const connection = await db.getConnection();
@@ -515,10 +582,30 @@ export async function answerQuestion({ message, history = [] }) {
   }
 
   const index = await assertIndex();
-  const { ai, config } = getClients();
-  const queryVector = await embed(message, "RETRIEVAL_QUERY");
-  const matches = await index.query({ vector: queryVector, topK: config.topK, includeMetadata: true });
-  const relevantMatches = rankRelevantMatches(message, matches.matches || []);
+  const { config } = getClients();
+  let matches;
+  if (index.isDocumentSchema) {
+    const { denseVectorName, integratedEmbeddingName } = getDocumentSearchFields(index.schemaFields);
+    let scoreBy;
+    if (integratedEmbeddingName) {
+      scoreBy = [{ type: "embed", field: integratedEmbeddingName, query: message }];
+    } else if (denseVectorName) {
+      const queryVector = await embed(message, "RETRIEVAL_QUERY");
+      scoreBy = [{ type: "dense_vector", field: denseVectorName, values: queryVector }];
+    } else {
+      throw new Error("The Pinecone document schema needs a dense_vector field or an integrated embedding field for chatbot search.");
+    }
+    const result = await index.namespace.documents.search({ scoreBy, topK: config.topK, includeFields: ["*"] });
+    matches = (result.matches || []).map((match) => {
+      const { _id, _score, ...metadata } = match;
+      return { id: _id, score: _score, metadata };
+    });
+  } else {
+    const queryVector = await embed(message, "RETRIEVAL_QUERY");
+    const result = await index.namespace.query({ vector: queryVector, topK: config.topK, includeMetadata: true });
+    matches = result.matches || [];
+  }
+  const relevantMatches = rankRelevantMatches(message, matches);
   const sources = relevantMatches.map((match) => ({
     title: match.metadata.title,
     sourceId: match.metadata.sourceId,
@@ -545,10 +632,12 @@ export async function checkChatbotStartup() {
     // Startup runs before any request has a tenant context. Validate the
     // shared Pinecone index here; tenant namespace selection happens per call.
     const description = await getPineconeClient().describeIndex(config.indexName);
-    const field = description.schema?.fields?._values;
-    const dimensions = description.dimension ?? field?.dimension;
-    const metric = description.metric ?? field?.metric;
-    if (dimensions !== config.dimensions) throw new Error(`Pinecone index has dimension ${dimensions ?? "unknown"}; expected ${config.dimensions}`);
+    const schemaFields = description.schema?.fields || {};
+    const vectorField = Object.values(schemaFields).find((field) => field?.type === "dense_vector");
+    const integratedEmbedding = Object.values(schemaFields).some((field) => field?.type === "string" && field?.embed);
+    const dimensions = description.dimension ?? vectorField?.dimension;
+    const metric = description.metric ?? vectorField?.metric;
+    if (!integratedEmbedding && dimensions !== config.dimensions) throw new Error(`Pinecone index has dimension ${dimensions ?? "unknown"}; expected ${config.dimensions}`);
     if (metric && metric !== "cosine") throw new Error(`Pinecone index uses metric '${metric}'; expected 'cosine'`);
     console.log(`Chatbot provider configuration validated (Pinecone index: ${config.indexName}, dimensions: ${config.dimensions}).`);
     return true;
