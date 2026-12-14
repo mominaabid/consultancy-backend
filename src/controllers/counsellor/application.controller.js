@@ -135,19 +135,40 @@ async function notifyLeadCounsellorOfApplicationEvent(applicationId, actor, { ty
   }
 }
 
-// Notify every admin of an application event — skips the acting user if
-// they're themselves an admin, so an admin's own action doesn't notify them.
-async function notifyAllAdmins(actor, { type, message, applicationId }) {
+// Notify the admins for the application's business and all super admins.
+// The acting user is skipped to avoid notifying them about their own action.
+async function notifyAllAdmins(actor, { type, message, applicationId, metadata = {} }) {
   try {
     const [[application]] = await rawDb.query("SELECT business_id FROM applications WHERE id = ? LIMIT 1", [applicationId]);
     const admins = await User.findAll({
-      where: { role: "admin", is_active: true, business_id: application?.business_id ?? null },
+      where: {
+        is_active: true,
+        [Op.or]: [
+          { role: "super_admin" },
+          { role: "admin", business_id: application?.business_id ?? null },
+        ],
+      },
       attributes: ["id"],
     });
+    const notificationMetadata = {
+      ...metadata,
+      applicationId,
+      businessId: application?.business_id ?? null,
+    };
     for (const admin of admins) {
-      if (admin.id === actor.id) continue;
-      await storeNotification(admin.id, type, message, { applicationId });
-      sseManager.sendToUser(admin.id.toString(), { type, message, applicationId });
+      if (String(admin.id) === String(actor.id)) continue;
+      try {
+        const notification = await storeNotification(admin.id, type, message, notificationMetadata);
+        sseManager.sendToUser(admin.id.toString(), {
+          id: notification.id,
+          type,
+          message,
+          applicationId,
+          metadata: notificationMetadata,
+        });
+      } catch (recipientError) {
+        console.error(`Failed to notify admin ${admin.id} about application ${applicationId}:`, recipientError);
+      }
     }
   } catch (err) {
     console.error("⚠️ Failed to notify admins of application event:", err);
@@ -941,6 +962,23 @@ export const createApplication = async (req, res) => {
     }
     await Promise.all(activityWrites);
 
+    if (["counsellor", "processing_officer"].includes(req.user?.role)) {
+      await notifyAllAdmins(req.user, {
+        type: "application_created",
+        message: `${req.user.name || "A team member"} created an application for ${lead.name} at ${universityName} (${finalCourseName}).`,
+        applicationId: application.id,
+        metadata: {
+          createdBy: requesterId,
+          createdByName: req.user.name,
+          createdByRole: req.user.role,
+          studentId: lead.id,
+          studentName: lead.name,
+          university: universityName,
+          course: finalCourseName,
+        },
+      });
+    }
+
     void (async () => {
       const student = await User.findByPk(lead.user_id, {
         attributes: ["id", "name", "email"],
@@ -1019,43 +1057,6 @@ export const createApplication = async (req, res) => {
         }
       }));
 
-      const admins = await User.findAll({
-        where: { role: { [Op.in]: ["admin", "super_admin"] }, is_active: true },
-        attributes: ["id"],
-      });
-
-      for (const admin of admins) {
-        if (String(admin.id) === String(requesterId)) continue;
-        const adminMessage = `${req.user.name} added an application for student ${lead.name} to ${universityName} (${finalCourseName}).`;
-        const adminNotification = await storeNotification(
-          admin.id,
-     "counsellor_added_application",
-          adminMessage,
-          {
-            applicationId: application.id,
-            counsellorId: req.user.id,
-            counsellorName: req.user.name,
-            studentId: lead.id,
-            studentName: lead.name,
-            university: universityName,
-            course: finalCourseName,
-          },
-        );
-        sseManager.sendToUser(admin.id.toString(), {
-          id: adminNotification.id,
-          type: "counsellor_added_application",
-          message: adminMessage,
-          metadata: {
-            applicationId: application.id,
-            counsellorId: req.user.id,
-            counsellorName: req.user.name,
-            studentId: lead.id,
-            studentName: lead.name,
-            university: universityName,
-            course: finalCourseName,
-          },
-        });
-      }
     }
     } catch (notifErr) {
       // Never fail the application creation because a notification could not be stored

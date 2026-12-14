@@ -36,6 +36,7 @@ import documentVaultRoutes from "./documentVault.routes.js";
 import calendarActivityRoutes from "./calendarActivity.routes.js";
 import { tenantContext } from "../middleware/auth.middleware.js";
 import businessRoutes from "./admin/business.routes.js";
+import systemUsersRoutes from "./admin/systemUsers.routes.js";
 // ADD THESE ROUTES
 
 // ❌ REMOVE THIS LINE if it exists
@@ -70,8 +71,13 @@ router.use("/admin", adminProfileRoutes);
 // restriction, which would otherwise intercept and 403 the self-check endpoint
 // (/admin/my-module-access) that non-admin roles are meant to call.
 router.use("/admin", accessControlRoutes);
+router.use("/admin", systemUsersRoutes);
 router.use("/admin/leads", adminLeadRoutes);
-router.use("/admin/online-queries", adminOnlineQueryRoutes); // admin-only
+router.use("/admin/online-queries", adminOnlineQueryRoutes); // module permission controls staff access
+// Staff dashboards use explicit online-query mounts so requests cannot fall
+// through to the legacy blanket admin-only handlers mounted under /admin.
+router.use("/counsellor/online-queries", adminOnlineQueryRoutes);
+router.use("/processingOfficer/online-queries", adminOnlineQueryRoutes);
 router.use("/admin/payments", adminPaymentRoutes);
 router.use("/admin", counsellorRoutes);
 router.use("/admin", processingOfficerAdminRoutes);

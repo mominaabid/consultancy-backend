@@ -1,26 +1,39 @@
 import rawDb from "../../config/db.js";
 
-// Canonical module list per role — the source of truth for what CAN be toggled.
-// A role/module pair with no row in the DB defaults to enabled, except
-// Accounts, which must be explicitly enabled by an administrator.
+// Canonical permission list per role. Child pages are stored independently so
+// the admin can enable a whole section or only selected submodules.
 const ROLE_MODULES = {
-  counsellor: ["dashboard", "leads", "applications", "accounts", "chats"],
-  processing_officer: ["dashboard", "leads", "applications", "accounts"],
+  counsellor: [
+    "dashboard", "online_queries", "leads", "applications",
+    "accounts", "chats", "staff_hub",
+    "countries", "cities", "universities", "misc_config", "ai_management",
+  ],
+  processing_officer: [
+    "dashboard", "online_queries", "leads", "applications",
+    "accounts", "chats", "staff_hub",
+    "countries", "cities", "universities", "misc_config", "ai_management",
+  ],
 };
 
 function defaultModuleEnabled(role, moduleKey) {
   if ((role === "counsellor" || role === "processing_officer") && moduleKey === "accounts") {
     return false;
   }
-  return true;
+  // Preserve existing defaults for modules these roles currently use.
+  if (["dashboard", "leads", "applications"].includes(moduleKey)) return true;
+  if (role === "counsellor" && moduleKey === "chats") return true;
+  if (moduleKey === "staff_hub") return true;
+  // Newly managed modules are opt-in until explicitly enabled.
+  return false;
 }
 
-// Business admins always manage their own business. A global Super Admin may
-// optionally select a business with ?businessId=...; the default is business 1.
+// Business admins always manage their own business. Super Admins use the
+// currently selected business from auth context, with explicit request values
+// taking precedence for callers that pass them directly.
 function permissionBusinessId(req) {
   if (req.user?.role !== "super_admin") return Number(req.user?.businessId);
   const requested = req.params.businessId || req.query.businessId || req.body?.businessId;
-  return requested == null || requested === "" ? 1 : Number(requested);
+  return requested == null || requested === "" ? Number(req.user?.businessId) || 1 : Number(requested);
 }
 
 // GET permissions for a role (admin-only management view)
@@ -117,30 +130,34 @@ export async function getMyModuleAccess(req, res) {
 }
 
 // MIDDLEWARE — block API access to a module if the caller's role has it disabled
-export function requireModule(moduleKey) {
+export function requireAnyModule(...moduleKeys) {
   return async (req, res, next) => {
     try {
       const role = req.user?.role;
       if (role === "admin" || role === "super_admin") return next();
       if (!ROLE_MODULES[role]) return next();
-      if (!ROLE_MODULES[role].includes(moduleKey)) {
+      const roleModules = moduleKeys.filter((moduleKey) => ROLE_MODULES[role].includes(moduleKey));
+      if (roleModules.length === 0) {
         return res.status(403).json({
           success: false,
-          message: `Access to "${moduleKey}" is not available for your role.`,
+          message: "Access to this resource is not available for your role.",
         });
       }
 
       const businessId = Number(req.user?.businessId);
       if (!Number.isInteger(businessId) || businessId < 1) return res.status(403).json({ success: false, message: "Your account is not assigned to a business." });
       const [rows] = await rawDb.query(
-        "SELECT is_enabled FROM role_module_permissions WHERE business_id = ? AND role = ? AND module_key = ?",
-        [businessId, role, moduleKey],
+        `SELECT module_key, is_enabled FROM role_module_permissions WHERE business_id = ? AND role = ? AND module_key IN (${roleModules.map(() => "?").join(",")})`,
+        [businessId, role, ...roleModules],
       );
-      const isEnabled = rows.length > 0 ? !!rows[0].is_enabled : defaultModuleEnabled(role, moduleKey);
-      if (!isEnabled) {
+      const stored = new Map(rows.map((row) => [row.module_key, !!row.is_enabled]));
+      const hasAccess = roleModules.some((moduleKey) =>
+        stored.has(moduleKey) ? stored.get(moduleKey) : defaultModuleEnabled(role, moduleKey),
+      );
+      if (!hasAccess) {
         return res.status(403).json({
           success: false,
-          message: `Access to "${moduleKey}" has been disabled for your role by an administrator.`,
+          message: `Access to the required module has been disabled for your role by an administrator.`,
         });
       }
       next();
@@ -149,4 +166,8 @@ export function requireModule(moduleKey) {
       res.status(500).json({ success: false, message: "Access check failed" });
     }
   };
+}
+
+export function requireModule(moduleKey) {
+  return requireAnyModule(moduleKey);
 }

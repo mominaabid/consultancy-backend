@@ -1,5 +1,6 @@
 // src/controllers/lead.controller.js
 import jwt from "jsonwebtoken";
+import { Op } from "sequelize";
 import db from "../models/mysql/index.js";
 // ✅ IMPORT RAW DATABASE CONNECTION
 import rawDb from "../config/db.js";
@@ -18,7 +19,7 @@ import { businessScope, businessScopedWhere } from "../utils/businessScope.js";
 import { getOrSyncConversation } from "./chat.controller.js";
 
 const { Lead, User, LeadEducation } = db;
-const findLeadForUser = async (req, id) => {
+const findLeadForUser = async (req, id, { includeUnassignedOfficerLeads = false } = {}) => {
   const where = businessScopedWhere(req, id);
   if (req.user?.role === "processing_officer") {
     const [officers] = await rawDb.query(
@@ -26,7 +27,14 @@ const findLeadForUser = async (req, id) => {
       [req.user.id],
     );
     if (!officers?.length) return null;
-    where.assigned_processing_officer_id = officers[0].id;
+    if (includeUnassignedOfficerLeads) {
+      where[Op.or] = [
+        { assigned_processing_officer_id: officers[0].id },
+        { assigned_processing_officer_id: null },
+      ];
+    } else {
+      where.assigned_processing_officer_id = officers[0].id;
+    }
   }
   return Lead.findOne({ where });
 };
@@ -682,7 +690,10 @@ export async function getAllLeads(req, res) {
 
 export async function getLeadById(req, res) {
   try {
-    const lead = await findLeadForUser(req, req.params.id);
+    // Processing Officers may open unassigned leads within their own branch
+    // (for example, leads just converted from online queries). Other lead
+    // operations keep the stricter assigned-officer check.
+    const lead = await findLeadForUser(req, req.params.id, { includeUnassignedOfficerLeads: true });
 
     if (!lead || lead.is_deleted) {
       return res.status(404).json({ message: "Lead not found." });
@@ -1252,6 +1263,16 @@ export async function updateStage(req, res) {
       performedBy: req.user.id,
       performedByRole: req.user.role,
       performedByName: req.user.name,
+    });
+
+    // Keep every open staff view for this tenant in sync with the new stage.
+    // This event intentionally has no message, so it refreshes data without
+    // creating a duplicate notification toast.
+    sseManager.sendToAll({
+      type: "lead_stage_changed",
+      leadId: lead.id,
+      oldStatus,
+      status,
     });
 
     await notifyLeadCounsellor(lead, req.user, {

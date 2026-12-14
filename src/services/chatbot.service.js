@@ -582,7 +582,7 @@ export async function answerQuestion({ message, history = [] }) {
   }
 
   const index = await assertIndex();
-  const { config } = getClients();
+  const { ai, config } = getClients();
   let matches;
   if (index.isDocumentSchema) {
     const { denseVectorName, integratedEmbeddingName } = getDocumentSearchFields(index.schemaFields);

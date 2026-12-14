@@ -113,6 +113,20 @@ export async function sendPasswordSetupEmail({ name, email, companyName, company
   }
 }
 
+export async function sendSystemUserSetupEmail({ name, email, companyName, companyCode, permission, businessId, setupLink }) {
+  const safe = (value) => String(value ?? "").replace(/[&<>\"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+  const roleLabel = ({ admin: "Admin", counsellor: "Counsellor", processing_officer: "Processing Officer", student: "Student" })[permission] || "System";
+  const { data, error } = await resend.emails.send({
+    ...(businessId ? { businessId } : {}),
+    from: `\"Qubix\" <${FROM_EMAIL}>`,
+    to: email,
+    subject: `Set up your Qubix ${roleLabel} account`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;color:#172033"><div style="padding:24px;border:1px solid #e2e8f0;border-radius:12px"><h2 style="color:#0878f9">Welcome to Qubix, ${safe(name)}!</h2><p>Your ${safe(roleLabel)} account for ${safe(companyName || "Qubix")} is ready. Set a password using the secure link below.</p>${loginCredentialsEmailHtml({ name, email, companyCode, companyName })}<p><a href="${safe(setupLink)}" style="display:inline-block;background:#0878f9;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:700">Set up password</a></p><p style="color:#64748b;font-size:13px">This link expires in 24 hours and can only be used once. If you did not expect this invitation, contact your administrator.</p></div></div>`,
+  });
+  if (error) throw error;
+  return data;
+}
+
 export async function sendBusinessAdminInvitationEmail({ name, email, companyName, companyCode, businessId, businessName, setupLink }) {
   const safe = (value) => String(value || "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
   const { data, error } = await resend.emails.send({

@@ -320,7 +320,9 @@ export async function verifySetupToken(req, res) {
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
         assertTokenTenant(decoded, req.tenant);
-        if (decoded.role !== "student" || decoded.purpose !== "setup") {
+        const invitedSystemRole = decoded.systemUserInvite === true
+            && ["admin", "counsellor", "processing_officer", "student"].includes(decoded.role);
+        if ((!invitedSystemRole && decoded.role !== "student") || decoded.purpose !== "setup") {
             return res.status(400).json({
                 success: false,
                 valid: false,
@@ -332,7 +334,7 @@ export async function verifySetupToken(req, res) {
 
         // Student setup links are single-use. The sentinel is replaced with
         // the password hash on first use, so old links stop validating.
-        if (!user || user.role !== "student" || user.password_hash !== "PENDING_SETUP" || Number(user.is_active) !== 0) {
+        if (!user || user.role !== decoded.role || user.password_hash !== "PENDING_SETUP" || Number(user.is_active) !== 0) {
             return res.status(404).json({
                 success: false,
                 valid: false,
@@ -383,7 +385,9 @@ export async function setupPassword(req, res) {
 
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
         assertTokenTenant(decoded, req.tenant);
-        if (decoded.role !== "student" || decoded.purpose !== "setup") {
+        const invitedSystemRole = decoded.systemUserInvite === true
+            && ["admin", "counsellor", "processing_officer", "student"].includes(decoded.role);
+        if ((!invitedSystemRole && decoded.role !== "student") || decoded.purpose !== "setup") {
             return res.status(400).json({
                 success: false,
                 message: "Invalid setup link"
@@ -397,7 +401,7 @@ export async function setupPassword(req, res) {
         // using the same link can only set the password once.
         const updated = await db.User.update(
             { password_hash: hashedPassword, is_active: 1 },
-            { where: { id: decoded.id, role: "student", password_hash: "PENDING_SETUP", is_active: 0 } }
+            { where: { id: decoded.id, role: decoded.role, password_hash: "PENDING_SETUP", is_active: 0 } }
         );
 
         if (updated === 0) {

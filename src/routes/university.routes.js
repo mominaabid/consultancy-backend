@@ -9,15 +9,16 @@ import {
     restoreUniversity  // ✅ Add this import
 } from "../controllers/university.controller.js";
 import auth from "../middleware/auth.middleware.js";
+import { requireModule } from "../controllers/admin/accessControl.controller.js";
 
 const router = Router();
 
 // ✅ All routes with auth (both admin and counsellor)
-router.get("/", auth, getUniversities);
-router.get("/:id", auth, getUniversityById);
-router.post("/", auth, createUniversity);
-router.put("/:id", auth, updateUniversity);
-router.delete("/:id", auth, deleteUniversity);
-router.put("/:id/restore", auth, restoreUniversity);  // ✅ Restore route
+router.get("/", auth, requireModule("universities"), getUniversities);
+router.get("/:id", auth, requireModule("universities"), getUniversityById);
+router.post("/", auth, requireModule("universities"), createUniversity);
+router.put("/:id", auth, requireModule("universities"), updateUniversity);
+router.delete("/:id", auth, requireModule("universities"), deleteUniversity);
+router.put("/:id/restore", auth, requireModule("universities"), restoreUniversity);
 
 export default router;

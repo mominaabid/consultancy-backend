@@ -11,7 +11,7 @@
 //      aur bas flag lag jata hai. (Wohi banda dobara poochh sakta hai.)
 //   2. Ye rows kabhi Leads Kanban / dashboard stats me nahi ginti.
 //
-// Admin-only: saare /admin/online-queries routes par `role('admin')` guard hai.
+// Admin and permitted staff roles use the shared /admin/online-queries endpoints.
 // ─────────────────────────────────────────────────────────────────────────────
 import db from "../models/mysql/index.js";
 import rawDb from "../config/db.js";
