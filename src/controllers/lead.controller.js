@@ -539,11 +539,13 @@ export async function getAllLeads(req, res) {
         l.*, 
         u.name as counsellor_name,
         c.name as source_name,
+        english_test.name as english_test_name,
         education.education
       FROM leads l
       LEFT JOIN counsellors cc ON l.counsellor_id = cc.id AND cc.is_deleted = 0
       LEFT JOIN users u ON cc.user_id = u.id AND u.is_deleted = 0
       LEFT JOIN config_values c ON l.source_id = c.id
+      LEFT JOIN config_values english_test ON l.english_test_id = english_test.id AND english_test.type = 'english_test_type'
       LEFT JOIN (
         SELECT
           le.lead_id,

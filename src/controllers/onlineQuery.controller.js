@@ -496,7 +496,12 @@ export async function getOnlineQueryStats(req, res) {
         SUM(status = 'reviewed')                                   AS reviewed,
         SUM(status = 'converted')                                  AS converted,
         SUM(status = 'spam')                                       AS spam,
-        SUM(DATE(created_at) = CURDATE())                          AS today
+        SUM(DATE(created_at) = CURDATE())                          AS today,
+        SUM(YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) AND DAYOFMONTH(created_at) BETWEEN 1 AND 7)   AS created_week_1,
+        SUM(YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) AND DAYOFMONTH(created_at) BETWEEN 8 AND 14)  AS created_week_2,
+        SUM(YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) AND DAYOFMONTH(created_at) BETWEEN 15 AND 21) AS created_week_3,
+        SUM(YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) AND DAYOFMONTH(created_at) BETWEEN 22 AND 28) AS created_week_4,
+        SUM(YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE()) AND DAYOFMONTH(created_at) >= 29)          AS created_week_5
       FROM online_queries
       WHERE is_deleted = 0 AND ${businessScope(req).sql}
     `, businessScope(req).params);
@@ -518,6 +523,7 @@ export async function getOnlineQueryStats(req, res) {
         converted,
         spam,
         today: Number(r.today || 0),
+        created_by_week: [1, 2, 3, 4, 5].map((week) => Number(r[`created_week_${week}`] || 0)),
         conversion_rate:
           considered > 0 ? Math.round((converted / considered) * 100) : 0,
       },

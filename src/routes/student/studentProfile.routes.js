@@ -1,7 +1,7 @@
 // src/routes/student/studentProfile.routes.js
 import express from "express";
 import auth from "../../middleware/auth.middleware.js";
-import { upload } from "../../middleware/upload.middleware.js";
+import { upload, withTenantUpload } from "../../middleware/upload.middleware.js";
 import {
   getStudentProfile,
   updateStudentProfile,
@@ -12,6 +12,6 @@ const router = express.Router();
 
 router.get("/profile", auth, getStudentProfile);
 router.put("/updateProfile", auth, updateStudentProfile);
-router.post("/upload-profile-picture", auth, upload.single("profileImage"), uploadProfilePicture);
+router.post("/upload-profile-picture", auth, withTenantUpload(upload.single("profileImage")), uploadProfilePicture);
 
 export default router;

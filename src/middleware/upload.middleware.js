@@ -1,6 +1,7 @@
 import multer from "multer";
 import path from "path";
 import fs from "fs";
+import { runWithTenant } from "../config/tenantContext.js";
 
 const getUploadsDir = () => {
   if (process.env.NODE_ENV === "production") {
@@ -40,3 +41,19 @@ export const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter,
 });
+
+// Multer's asynchronous file write callback can run outside the tenant's
+// AsyncLocalStorage scope established by auth middleware. Re-enter the
+// authenticated tenant context before continuing to a controller that queries
+// the tenant database.
+export const withTenantUpload = (uploadMiddleware) => (req, res, next) =>
+  uploadMiddleware(req, res, (error) => {
+    if (!req.tenant || !req.tenantDB) {
+      return next(error || new Error("Authenticated tenant context is unavailable for file upload"));
+    }
+
+    return runWithTenant(
+      { ...req.tenant, db: req.tenantDB, businessId: req.user?.businessId },
+      () => (error ? next(error) : next()),
+    );
+  });

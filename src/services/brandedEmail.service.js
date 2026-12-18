@@ -5,7 +5,9 @@ export function createBrandedResend(apiKey) {
   const send = client.emails.send.bind(client.emails);
   client.emails.send = async (message, options) => {
     const { businessId: _businessId, businessName: _businessName, ...payload } = message;
-    const brandedHtml = `<div style="max-width:640px;margin:0 auto;font-family:Arial,sans-serif;color:#172033"><main>${payload.html || ""}</main><footer style="padding:16px 20px;text-align:center;color:#64748b;font-size:12px">Powered by Qubix</footer></div>`;
+    const frontendUrl = (process.env.FRONTEND_URL || "").replace(/\/+$/, "");
+    const logoUrl = `${frontendUrl}/qubix-navy-gold-logo.png`;
+    const brandedHtml = `<div style="max-width:640px;margin:0 auto;font-family:Arial,sans-serif;color:#172033"><header style="padding:18px 20px 12px;text-align:center"><img src="${logoUrl}" alt="QUBIX — Manage Better. Grow Faster." width="190" style="display:block;width:190px;max-width:80%;height:auto;margin:0 auto"></header><main>${payload.html || ""}</main><footer style="padding:16px 20px;text-align:center;color:#64748b;font-size:12px">Powered by Qubix</footer></div>`;
     const brandedMessage = { ...payload, html: brandedHtml };
     const maxAttempts = options?.idempotencyKey ? 3 : 1;
     let lastResult;
