@@ -9,7 +9,7 @@ function emailShell({ preheader = "", bodyHtml }) {
     <div style="background:#f4f6f8;padding:32px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
       <div style="display:none;max-height:0;overflow:hidden;">${preheader}</div>
       <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:12px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.08);">
-        <div style="background:linear-gradient(135deg,#0d9488,#0f766e);padding:28px 32px;">
+        <div style="background:#063B70;padding:28px 32px;">
           <span style="color:#ffffff;font-size:20px;font-weight:700;letter-spacing:0.3px;">Qubix</span>
         </div>
         <div style="padding:32px;color:#1f2937;font-size:14px;line-height:1.6;">
@@ -50,7 +50,7 @@ export async function sendProcessingOfficerPasswordSetupEmail({
           </p>
           <div style="text-align:center;margin:28px 0;">
             <a href="${setupLink}"
-               style="display:inline-block;background:#0d9488;color:#ffffff;
+               style="display:inline-block;background:#063B70;color:#ffffff;
                       padding:13px 32px;border-radius:8px;text-decoration:none;
                       font-weight:600;font-size:14px;">
               Set Your Password
@@ -119,7 +119,7 @@ export async function sendApplicationAssignmentEmail({
           </table>
           <div style="text-align:center;margin:28px 0 4px;">
             <a href="${process.env.FRONTEND_URL}/processingOfficer/applications"
-               style="display:inline-block;background:#0d9488;color:#ffffff;
+               style="display:inline-block;background:#063B70;color:#ffffff;
                       padding:13px 32px;border-radius:8px;text-decoration:none;
                       font-weight:600;font-size:14px;">
               View My Applications

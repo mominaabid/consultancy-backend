@@ -13,11 +13,11 @@ export async function sendPasswordResetEmail({ name, email, companyName, busines
     subject: "Reset your Qubix password",
     html: `
       <div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;color:var(--brand-navy)">
-        <h2 style="color:#0878f9">Reset your password</h2>
+        <h2 style="color:#063B70">Reset your password</h2>
         <p>Hello ${escapeHtml(name || "there")},</p>
         <p><strong>Company:</strong> ${escapeHtml(companyName || "Qubix")}</p>
         <p>We received a request to reset the password for your Qubix account. Use the button below to choose a new password.</p>
-        <p style="margin:28px 0"><a href="${escapeHtml(resetLink)}" style="display:inline-block;background:#0878f9;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700">Reset password</a></p>
+        <p style="margin:28px 0"><a href="${escapeHtml(resetLink)}" style="display:inline-block;background:#063B70;color:#fff;padding:12px 24px;border-radius:8px;text-decoration:none;font-weight:700">Reset password</a></p>
         <p style="color:#64748b;font-size:13px">This link expires in 20 minutes and can be used once. If you did not request this, you can ignore this email.</p>
       </div>
     `,
@@ -41,7 +41,7 @@ export async function sendCounsellorPasswordSetupEmail({
       subject: "Set up your Qubix counsellor account",
       html: `
         <div style="font-family: sans-serif; max-width: 500px; margin: 0 auto;">
-          <h2 style="color: #0d9488;">Welcome to Qubix, ${name}!</h2>
+          <h2 style="color: #063B70;">Welcome to Qubix, ${name}!</h2>
           
           <p>
             Your counsellor account has been created. Click the button below to set your password and access your dashboard.
@@ -49,7 +49,7 @@ export async function sendCounsellorPasswordSetupEmail({
           ${loginCredentialsEmailHtml({ name, email, companyCode, companyName })}
 
           <a href="${setupLink}" 
-             style="display:inline-block; background:#0d9488; color:#fff; 
+             style="display:inline-block; background:#063B70; color:#fff; 
                     padding:12px 28px; border-radius:8px; text-decoration:none; 
                     font-weight:600; margin:20px 0;">
             Set My Password
@@ -86,12 +86,12 @@ export async function sendPasswordSetupEmail({ name, email, companyName, company
       subject: "Set up your Qubix student account",
       html: `
         <div style="font-family: sans-serif; max-width: 500px; margin: 0 auto;">
-          <h2 style="color: #0d9488;">Welcome to Qubix, ${name}!</h2>
+          <h2 style="color: #063B70;">Welcome to Qubix, ${name}!</h2>
           <p>Your counsellor has moved your application forward. Click below to set your password.</p>
           ${loginCredentialsEmailHtml({ name, email, companyCode, companyName })}
 
           <a href="${setupLink}" 
-             style="display:inline-block; background:#0d9488; color:#fff; 
+             style="display:inline-block; background:#063B70; color:#fff; 
                     padding:12px 28px; border-radius:8px; text-decoration:none; 
                     font-weight:600; margin:20px 0;">
             Set My Password
@@ -121,7 +121,7 @@ export async function sendSystemUserSetupEmail({ name, email, companyName, compa
     from: `\"Qubix\" <${FROM_EMAIL}>`,
     to: email,
     subject: `Set up your Qubix ${roleLabel} account`,
-    html: `<div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;color:#172033"><div style="padding:24px;border:1px solid #e2e8f0;border-radius:12px"><h2 style="color:#0878f9">Welcome to Qubix, ${safe(name)}!</h2><p>Your ${safe(roleLabel)} account for ${safe(companyName || "Qubix")} is ready. Set a password using the secure link below.</p>${loginCredentialsEmailHtml({ name, email, companyCode, companyName })}<p><a href="${safe(setupLink)}" style="display:inline-block;background:#0878f9;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:700">Set up password</a></p><p style="color:#64748b;font-size:13px">This link expires in 24 hours and can only be used once. If you did not expect this invitation, contact your administrator.</p></div></div>`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;color:#172033"><div style="padding:24px;border:1px solid #e2e8f0;border-radius:12px"><h2 style="color:#063B70">Welcome to Qubix, ${safe(name)}!</h2><p>Your ${safe(roleLabel)} account for ${safe(companyName || "Qubix")} is ready. Set a password using the secure link below.</p>${loginCredentialsEmailHtml({ name, email, companyCode, companyName })}<p><a href="${safe(setupLink)}" style="display:inline-block;background:#063B70;color:#fff;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:700">Set up password</a></p><p style="color:#64748b;font-size:13px">This link expires in 24 hours and can only be used once. If you did not expect this invitation, contact your administrator.</p></div></div>`,
   });
   if (error) throw error;
   return data;
@@ -135,7 +135,7 @@ export async function sendBusinessAdminInvitationEmail({ name, email, companyNam
     from: `"Qubix" <${FROM_EMAIL}>`,
     to: email,
       subject: `Set up your Qubix ${businessName} Branch Admin account`,
-    html: `<div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;color:#172033"><div style="padding:24px;border:1px solid #e2e8f0;border-radius:12px"><h2>Branch Admin invitation</h2><p>Hello ${safe(name)},</p><p><strong>Company:</strong> ${safe(companyName || "Qubix")}</p><p>You have been invited to administer the branch <strong>${safe(businessName)}</strong>.</p><p>Your email is ${safe(email)}. Set a password using this secure link:</p>${loginCredentialsEmailHtml({ name, email, companyCode, companyName })}<p><a href="${safe(setupLink)}" style="display:inline-block;background:#1677ff;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold">Set up account</a></p><p style="color:#64748b;font-size:13px">This link expires in 24 hours and can only be used once. Qubix will never email you a password.</p></div></div>`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;color:#172033"><div style="padding:24px;border:1px solid #e2e8f0;border-radius:12px"><h2>Branch Admin invitation</h2><p>Hello ${safe(name)},</p><p><strong>Company:</strong> ${safe(companyName || "Qubix")}</p><p>You have been invited to administer the branch <strong>${safe(businessName)}</strong>.</p><p>Your email is ${safe(email)}. Set a password using this secure link:</p>${loginCredentialsEmailHtml({ name, email, companyCode, companyName })}<p><a href="${safe(setupLink)}" style="display:inline-block;background:#063B70;color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold">Set up account</a></p><p style="color:#64748b;font-size:13px">This link expires in 24 hours and can only be used once. Qubix will never email you a password.</p></div></div>`,
   });
   if (error) throw error;
   return data;
@@ -154,7 +154,7 @@ export async function sendNewWebsiteLeadEmail({ adminEmail, adminName, lead }) {
       }`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">🌐 New Website Lead</h1>
             <p style="color: #ccfbf1; margin: 10px 0 0 0;">Someone just applied via the Qubix website</p>
           </div>
@@ -166,8 +166,8 @@ export async function sendNewWebsiteLeadEmail({ adminEmail, adminName, lead }) {
               A new lead has just been submitted through the Qubix website and is waiting in the <strong>New</strong> stage of the Leads page.
             </p>
 
-            <div style="background: #f0fdfa; border-left: 4px solid #0d9488; padding: 20px; border-radius: 12px; margin: 25px 0;">
-              <h3 style="color: #0d9488; margin: 0 0 15px 0;">👤 Lead Details</h3>
+            <div style="background: #f0fdfa; border-left: 4px solid #063B70; padding: 20px; border-radius: 12px; margin: 25px 0;">
+              <h3 style="color: #063B70; margin: 0 0 15px 0;">👤 Lead Details</h3>
               <table style="width: 100%;">
                 <tr><td style="padding: 8px 0;"><strong>Reference:</strong><td>${reference}</tr>
                 <tr><td style="padding: 8px 0;"><strong>Name:</strong><td>${lead.name}</tr>
@@ -179,7 +179,7 @@ export async function sendNewWebsiteLeadEmail({ adminEmail, adminName, lead }) {
 
             <div style="text-align: center; margin: 30px 0;">
               <a href="${process.env.FRONTEND_URL}/adminPanel/leads"
-                 style="display: inline-block; background: #0d9488; color: white; padding: 12px 32px;
+                 style="display: inline-block; background: #063B70; color: white; padding: 12px 32px;
                         border-radius: 8px; text-decoration: none; font-weight: bold;">
                 📋 Open Leads Page
               </a>
@@ -211,7 +211,7 @@ export async function sendNewOnlineQueryEmail({ adminEmail, adminName, query }) 
       }`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #2563EB 0%, #1e40af 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">🌐 New Online Query</h1>
             <p style="color: #dbeafe; margin: 10px 0 0 0;">Someone just submitted the Qubix website form</p>
           </div>
@@ -268,7 +268,7 @@ export async function sendLeadConfirmationEmail({ to, name, reference }) {
       subject: "We've received your request — Qubix",
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 500px; margin: 0 auto;">
-          <h2 style="color: #0d9488;">Thanks, ${name || "there"}!</h2>
+          <h2 style="color: #063B70;">Thanks, ${name || "there"}!</h2>
 
           <p style="color: #4b5563; line-height: 1.6;">
             Your request has been submitted successfully.${
@@ -311,7 +311,7 @@ export async function sendApplicationInProgressEmail({
       subject: `Application created — ${university}`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%); padding: 28px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 28px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">Your application is in progress</h1>
           </div>
           <div style="padding: 28px; background: white; color: #4b5563; line-height: 1.6;">
@@ -320,7 +320,7 @@ export async function sendApplicationInProgressEmail({
             <p><strong>Application ID:</strong> #${applicationId}</p>
             <p>We’ll email you when your application is submitted.</p>
             <p style="text-align:center; margin:28px 0;">
-              <a href="${process.env.FRONTEND_URL}/student/application" style="display:inline-block; background:#0d9488; color:#fff; padding:12px 28px; border-radius:8px; text-decoration:none; font-weight:600;">Track Application</a>
+              <a href="${process.env.FRONTEND_URL}/student/application" style="display:inline-block; background:#063B70; color:#fff; padding:12px 28px; border-radius:8px; text-decoration:none; font-weight:600;">Track Application</a>
             </p>
           </div>
         </div>
@@ -349,7 +349,7 @@ export async function sendApplicationSubmittedEmail({
       subject: `${name} — Application Submitted to ${university}`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #3b82f6 0%, #2563eb 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">✅ Application Submitted!</h1>
             <p style="color: #dbeafe; margin: 10px 0 0 0;">Your application has been sent to the university</p>
           </div>
@@ -412,7 +412,7 @@ export async function sendOfferReceivedEmail({
       subject: `🎉 ${name} — Offer Letter Received from ${university}`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #10b981 0%, #059669 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">🎉 Congratulations!</h1>
             <p style="color: #d1fae5; margin: 10px 0 0 0;">You've received an offer letter!</p>
           </div>
@@ -474,7 +474,7 @@ export async function sendFeeSubmittedEmail({
       subject: `${name} — Fee Submitted for ${university}`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">💳 Fee Submitted</h1>
             <p style="color: #ccfbf1; margin: 10px 0 0 0;">Your application fee has been recorded</p>
           </div>
@@ -487,14 +487,14 @@ export async function sendFeeSubmittedEmail({
               Your application is moving forward to the visa filing stage.
             </p>
 
-            <div style="background: #f0fdfa; border-left: 4px solid #0d9488; padding: 20px; border-radius: 12px; margin: 25px 0;">
-              <h3 style="color: #0f766e; margin: 0 0 10px 0;">📋 What's next?</h3>
+            <div style="background: #f0fdfa; border-left: 4px solid #063B70; padding: 20px; border-radius: 12px; margin: 25px 0;">
+              <h3 style="color: #042849; margin: 0 0 10px 0;">📋 What's next?</h3>
               <p style="color: #4b5563;margin:0;">Your counsellor will be in touch as your visa filing is prepared.</p>
             </div>
 
             <div style="text-align: center; margin: 30px 0;">
               <a href="${process.env.FRONTEND_URL}/student/applications"
-                 style="display: inline-block; background: #0d9488; color: white; padding: 12px 32px;
+                 style="display: inline-block; background: #063B70; color: white; padding: 12px 32px;
                         border-radius: 8px; text-decoration: none; font-weight: bold;">
                 📋 View Application
               </a>
@@ -528,7 +528,7 @@ export async function sendVisaFiledEmail({
       subject: `${name} — Visa Application Filed for ${university}`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">✈️ Visa Application Filed</h1>
             <p style="color: #ede9fe; margin: 10px 0 0 0;">Your visa application has been submitted!</p>
           </div>
@@ -594,7 +594,7 @@ export async function sendVisaApprovedEmail({
       subject: `🎉 ${name} — Visa Approved for ${university}`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #059669 0%, #047857 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">🎊 VISA APPROVED! 🎊</h1>
             <p style="color: #d1fae5; margin: 10px 0 0 0;">Congratulations! Your student visa has been approved</p>
           </div>
@@ -670,7 +670,7 @@ export async function sendApplicationRejectedEmail({
       subject: `${name} — Application Status Update from ${university}`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #dc2626 0%, #b91c1c 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">📢 Application Update</h1>
             <p style="color: #fecaca; margin: 10px 0 0 0;">Important update regarding your application</p>
           </div>
@@ -739,7 +739,7 @@ export async function sendApplicationConfirmationEmail({
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.1);">
           
-          <div style="background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0; font-size: 28px; font-weight: bold;">🎓 Application Created!</h1>
             <p style="color: #ccfbf1; margin: 10px 0 0 0;">Your journey to studying abroad begins here</p>
           </div>
@@ -754,8 +754,8 @@ export async function sendApplicationConfirmationEmail({
               Our team will review your application and guide you through the admission process.
             </p>
             
-            <div style="background: #f0fdf4; border-left: 4px solid #0d9488; padding: 20px; border-radius: 12px; margin-bottom: 25px;">
-              <h3 style="color: #0d9488; margin: 0 0 15px 0; font-size: 18px;">📋 Application Details</h3>
+            <div style="background: #f0fdf4; border-left: 4px solid #063B70; padding: 20px; border-radius: 12px; margin-bottom: 25px;">
+              <h3 style="color: #063B70; margin: 0 0 15px 0; font-size: 18px;">📋 Application Details</h3>
               
               <table style="width: 100%; border-collapse: collapse;">
                 <tr><td style="padding: 8px 0; color: #6b7280; font-size: 14px; width: 120px;"><strong>Application ID:</strong><td style="padding: 8px 0; color: #1f2937; font-size: 14px;">#${applicationId}</tr>
@@ -777,7 +777,7 @@ export async function sendApplicationConfirmationEmail({
             
             <div style="text-align: center; margin: 30px 0;">
               <a href="${process.env.FRONTEND_URL || "http://localhost:5173"}/student/applications" 
-                 style="display: inline-block; background: #0d9488; color: white; padding: 12px 32px; 
+                 style="display: inline-block; background: #063B70; color: white; padding: 12px 32px; 
                         border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 16px;
                         box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
                 🔗 View My Application
@@ -831,7 +831,7 @@ export async function sendChatNotificationEmail({
       ? `${process.env.FRONTEND_URL}/student/chat`
       : `${process.env.FRONTEND_URL}/counsellor/chats`;
 
-    const themeColor = isStudent ? '#0d9488' : '#7c3aed';
+    const themeColor = '#063B70';
     const senderLabel = senderRole === 'counsellor' ? 'Your Counsellor' : 'Your Student';
 
     const { data, error } = await resend.emails.send({
@@ -919,7 +919,7 @@ export async function sendNoteAddedEmail({
       subject: `📝 New note on ${subjectLabel} - Qubix`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 500px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #00A78E 0%, #00865F 100%); padding: 24px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 24px 20px; text-align: center;">
             <h1 style="color: white; margin: 0; font-size: 22px;">📝 New Note Added</h1>
             <p style="color: rgba(255,255,255,0.85); margin: 8px 0 0 0; font-size: 14px;">${subjectLabel}</p>
           </div>
@@ -930,14 +930,14 @@ export async function sendNoteAddedEmail({
             <p style="color: #6b7280; font-size: 14px; margin: 0 0 20px 0;">
               <strong>${addedByName || "Someone"}</strong> added a note on <strong>${subjectLabel}</strong>:
             </p>
-            <div style="background: #f3f4f6; border-left: 4px solid #00A78E; border-radius: 8px; padding: 16px 20px; margin: 0 0 24px 0;">
+            <div style="background: #f3f4f6; border-left: 4px solid #063B70; border-radius: 8px; padding: 16px 20px; margin: 0 0 24px 0;">
               <p style="color: #1f2937; font-size: 14px; margin: 0; font-style: italic; line-height: 1.6;">
                 "${notePreview ? (notePreview.length >= 160 ? notePreview.substring(0, 160) + '...' : notePreview) : ''}"
               </p>
             </div>
             ${portalLink ? `
             <div style="text-align: center; margin: 24px 0;">
-              <a href="${portalLink}" style="display: inline-block; background: #00A78E; color: white; padding: 12px 32px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 15px;">
+              <a href="${portalLink}" style="display: inline-block; background: #063B70; color: white; padding: 12px 32px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 15px;">
                 View in Portal
               </a>
             </div>` : ""}
@@ -997,7 +997,7 @@ export async function sendDebitNotificationEmail({
       subject: `Fee Debited - Invoice ${invoiceNumber}`,
       html: `
         <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-          <div style="background: linear-gradient(135deg, #dc2626 0%, #b91c1c 100%); padding: 30px 20px; text-align: center;">
+          <div style="background:#063B70; padding: 30px 20px; text-align: center;">
             <h1 style="color: white; margin: 0;">💰 Fee Debited</h1>
             <p style="color: #fecaca; margin: 10px 0 0 0;">A fee has been charged to your account</p>
           </div>
@@ -1079,7 +1079,7 @@ export async function sendCreditNotificationEmail({
 
   const emailHtml = (isAdmin = false) => `
     <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f9fafb; border-radius: 16px; overflow: hidden;">
-      <div style="background: linear-gradient(135deg, #059669 0%, #047857 100%); padding: 30px 20px; text-align: center;">
+      <div style="background:#063B70; padding: 30px 20px; text-align: center;">
         <h1 style="color: white; margin: 0;">✅ Payment Received</h1>
         <p style="color: #d1fae5; margin: 10px 0 0 0;">${isAdmin ? `Payment from ${studentName}` : 'Your payment has been recorded'}</p>
       </div>
