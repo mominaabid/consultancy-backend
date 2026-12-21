@@ -34,6 +34,8 @@ router.post("/", createBusiness);
 router.put("/:id", updateBusiness);
 router.get("/:id/users", listBusinessUsers);
 router.put("/:id/admin", assignBusinessAdmin);
+router.post("/:id/admin", createBranchAdmin);
+router.delete("/:id/admin", unassignBusinessAdmin);
 router.post("/users/:userId/resend-invitation", resendBusinessAdminInvitation);
 
 export default router;
