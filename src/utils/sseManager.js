@@ -1,6 +1,6 @@
 import { getTenantContext } from "../config/tenantContext.js";
 
-class SSEManager {
+export class SSEManager {
   constructor() {
     this.clients = new Map();
   }
@@ -21,7 +21,7 @@ class SSEManager {
     );
 
     const scopedId = `${tenantId}:${userId}`;
-    const client = { userId, role, res, tenantId };
+    const client = { userId, role, res, tenantId, businessId: Number(req?.user?.businessId) || null };
     const userClients = this.clients.get(scopedId) || new Set();
     userClients.add(client);
     this.clients.set(scopedId, userClients);
@@ -83,6 +83,30 @@ class SSEManager {
         } catch (err) {
           console.error(`Error sending to user ${client.userId}:`, err);
           this.removeClient(client.userId, tenantId, client);
+        }
+      }
+    }
+    return sent;
+  }
+
+  sendToBusiness(tenantId, businessId, event) {
+    const targetTenant = Number(tenantId);
+    const targetBusiness = Number(businessId);
+    if (!Number.isSafeInteger(targetTenant) || !Number.isSafeInteger(targetBusiness)) return 0;
+    let sent = 0;
+    for (const clients of this.clients.values()) {
+      for (const client of [...clients]) {
+        if (Number(client.tenantId) !== targetTenant || Number(client.businessId) !== targetBusiness) continue;
+        try {
+          if (client.res.writableEnded || client.res.destroyed) {
+            this.removeClient(client.userId, targetTenant, client);
+            continue;
+          }
+          client.res.write(`data: ${JSON.stringify(event)}\n\n`);
+          sent += 1;
+        } catch (err) {
+          console.error(`Error sending social update to user ${client.userId}:`, err);
+          this.removeClient(client.userId, targetTenant, client);
         }
       }
     }

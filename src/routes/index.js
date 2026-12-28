@@ -37,6 +37,9 @@ import calendarActivityRoutes from "./calendarActivity.routes.js";
 import { tenantContext } from "../middleware/auth.middleware.js";
 import businessRoutes from "./admin/business.routes.js";
 import systemUsersRoutes from "./admin/systemUsers.routes.js";
+import metaLeadAdsRoutes from "./metaLeadAds.routes.js";
+import whatsappWebhookRoutes from "./whatsappWebhook.routes.js";
+import socialRoutes from "./social.routes.js";
 // ADD THESE ROUTES
 
 // ❌ REMOVE THIS LINE if it exists
@@ -52,6 +55,9 @@ router.use("/cities", cityRoutes);
 router.use("/universities", universityRoutes);
 router.use("/config", configRoutes); 
 router.use("/auth", authRoutes);
+router.use("/integrations/meta", metaLeadAdsRoutes);
+router.use("/integrations/whatsapp", whatsappWebhookRoutes);
+router.use("/integrations/social", socialRoutes);
 router.use("/admin/businesses", businessRoutes);
 router.use("/chat", chatRoutes);
 router.use("/chatbot", chatbotRoutes);

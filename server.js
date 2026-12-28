@@ -17,6 +17,9 @@ import db from "./src/config/db.js";
 import routes from "./src/routes/index.js";
 import staffSocketManager from "./src/services/socket.service.js";
 import { checkChatbotStartup } from "./src/services/chatbot.service.js";
+import { startMetaLeadAdsWorker } from "./src/controllers/metaLeadAds.controller.js";
+import { startSocialPublishWorker } from "./src/controllers/social.controller.js";
+import { listActiveTenants, getTenantPool } from "./src/config/tenantDatabase.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,7 +57,15 @@ app.use(
   }),
 );
 
-app.use(express.json());
+app.use(express.urlencoded({ extended: false, limit: "10kb" }));
+app.use(express.json({
+  verify: (req, _res, buffer) => {
+    if (["/api/v1/integrations/meta/webhook", "/api/v1/integrations/whatsapp/webhook", "/api/v1/integrations/social/webhook"]
+      .some((path) => String(req.originalUrl || "").startsWith(path))) {
+      req.rawBody = Buffer.from(buffer);
+    }
+  },
+}));
 
 app.use("/uploads", express.static(UPLOADS_DIR));
 
@@ -67,6 +78,8 @@ async function start() {
     // ✅ Test MySQL connection (mysql2/promise)
     await db.master.query('SELECT 1');
     await checkChatbotStartup();
+    startMetaLeadAdsWorker();
+    startSocialPublishWorker(listActiveTenants, getTenantPool);
 
     server.listen(PORT, "0.0.0.0", () => {
       console.log(`🚀 Server running on port ${PORT}`);

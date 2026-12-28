@@ -25,6 +25,7 @@ router.get("/stats", getOnlineQueryStats);
 router.get("/", getAllOnlineQueries);
 router.get("/:id", getOnlineQueryById);
 router.put("/:id/status", updateOnlineQueryStatus);
+router.post("/:id/note", addOnlineQueryNote);
 router.put("/:id/note", addOnlineQueryNote);
 router.post("/:id/convert", convertQueryToLead);
 router.delete("/:id", deleteOnlineQuery);

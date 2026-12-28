@@ -437,6 +437,7 @@ export async function getAllOnlineQueries(req, res) {
         (
           SELECT l.id FROM leads l
            WHERE l.is_deleted = 0 AND l.business_id = q.business_id
+             AND LOWER(COALESCE(q.source, '')) <> 'whatsapp'
              AND (
                l.email = q.email
                OR REPLACE(REPLACE(REPLACE(REPLACE(l.phone,' ',''),'-',''),'+',''),'(','')
@@ -448,7 +449,13 @@ export async function getAllOnlineQueries(req, res) {
       LEFT JOIN users ru ON q.reviewed_by  = ru.id
       LEFT JOIN users cu ON q.converted_by = cu.id
       ${where}
-      ORDER BY q.created_at DESC
+      ORDER BY
+        CASE
+          WHEN LOWER(COALESCE(q.source, '')) = 'whatsapp' AND LOWER(COALESCE(q.status, '')) = 'new' THEN 0
+          ELSE 1
+        END,
+        q.updated_at DESC,
+        q.id DESC
       LIMIT ? OFFSET ?
     `;
 
@@ -463,6 +470,32 @@ export async function getAllOnlineQueries(req, res) {
       parseInt(limit),
       parseInt(offset),
     ]);
+
+    // WhatsApp query row timestamps can be timezone-normalized differently by
+    // MySQL drivers. The inbound event timestamp is the authoritative activity time.
+    const whatsappIds = (rows || [])
+      .filter((row) => String(row.source || "").toLowerCase() === "whatsapp")
+      .map((row) => Number(row.id))
+      .filter(Number.isSafeInteger);
+    if (whatsappIds.length) {
+      try {
+        const placeholders = whatsappIds.map(() => "?").join(",");
+        const [activityRows] = await rawDb.query(
+          `SELECT query_id,
+                  DATE_FORMAT(MAX(message_created_at), '%Y-%m-%dT%H:%i:%s.000Z') AS latest_activity_at
+             FROM whatsapp_inbound_messages
+            WHERE query_id IN (${placeholders})
+            GROUP BY query_id`,
+          whatsappIds,
+        );
+        const latestByQuery = new Map(activityRows.map((row) => [Number(row.query_id), row.latest_activity_at]));
+        for (const row of rows) {
+          row.latest_activity_at = latestByQuery.get(Number(row.id)) || row.updated_at;
+        }
+      } catch (error) {
+        if (error.code !== "ER_NO_SUCH_TABLE") throw error;
+      }
+    }
 
     return res.json({
       success: true,
@@ -559,11 +592,20 @@ export async function getOnlineQueryById(req, res) {
     }
 
     const match = await findMatchingLead(query.email, query.phone, query.business_id);
+    const [notes] = await rawDb.query(
+      `SELECT n.id, n.note, n.created_by, n.created_at, u.name AS created_by_name
+         FROM online_query_notes n
+         LEFT JOIN users u ON u.id = n.created_by
+        WHERE n.online_query_id = ? AND n.business_id = ?
+        ORDER BY n.created_at ASC, n.id ASC`,
+      [query.id, query.business_id]
+    );
 
     return res.json({
       success: true,
       data: {
         ...query,
+        notes: notes || [],
         existing_lead: match
           ? {
               id: match.lead.id,
@@ -639,7 +681,13 @@ export async function updateOnlineQueryStatus(req, res) {
 // ─────────────────────────────────────────────────────────────────────────────
 export async function addOnlineQueryNote(req, res) {
   try {
-    const { note } = req.body || {};
+    const note = String(req.body?.note || "").trim();
+    if (!note) {
+      return res.status(400).json({ success: false, message: "Enter a note before saving." });
+    }
+    if (note.length > 5000) {
+      return res.status(400).json({ success: false, message: "Notes must be 5,000 characters or fewer." });
+    }
 
     const query = await OnlineQuery.findOne({ where: businessScopedWhere(req, req.params.id) });
     if (!query) {
@@ -648,13 +696,21 @@ export async function addOnlineQueryNote(req, res) {
         .json({ success: false, message: "Online query not found." });
     }
 
-    await rawDb.query(`UPDATE online_queries SET admin_note = ? WHERE id = ? AND business_id = ?`, [
-      note ? String(note).trim() : null,
-      query.id,
-      query.business_id,
-    ]);
+    const [result] = await rawDb.query(
+      `INSERT INTO online_query_notes (business_id, online_query_id, note, created_by)
+       VALUES (?, ?, ?, ?)`,
+      [query.business_id, query.id, note, req.user.id]
+    );
 
-    return res.json({ success: true, message: "Note saved." });
+    const [savedRows] = await rawDb.query(
+      `SELECT n.id, n.note, n.created_by, n.created_at, u.name AS created_by_name
+         FROM online_query_notes n
+         LEFT JOIN users u ON u.id = n.created_by
+        WHERE n.id = ? AND n.business_id = ?
+        LIMIT 1`,
+      [result.insertId, query.business_id]
+    );
+    return res.status(201).json({ success: true, message: "Note added.", data: savedRows?.[0] || null });
   } catch (error) {
     console.error("❌ Error saving online query note:", error);
     return res

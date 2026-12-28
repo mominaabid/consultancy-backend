@@ -639,7 +639,6 @@ export async function checkChatbotStartup() {
     const metric = description.metric ?? vectorField?.metric;
     if (!integratedEmbedding && dimensions !== config.dimensions) throw new Error(`Pinecone index has dimension ${dimensions ?? "unknown"}; expected ${config.dimensions}`);
     if (metric && metric !== "cosine") throw new Error(`Pinecone index uses metric '${metric}'; expected 'cosine'`);
-    console.log(`Chatbot provider configuration validated (Pinecone index: ${config.indexName}, dimensions: ${config.dimensions}).`);
     return true;
   } catch (error) {
     console.error(`Chatbot is not ready: ${error.message}`);
