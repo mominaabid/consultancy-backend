@@ -22,6 +22,11 @@ export function socialError(error, { operation = "unknown", platform = "facebook
     code: "instagram_media_not_ready",
     message: "Instagram could not publish this media container because its media ID was not available. The container must reach FINISHED before publishing; verify that Meta can fetch the public HTTPS media URL and retry.",
   };
+  if (platform === "instagram" && code === 36003) return {
+    status: 422,
+    code: "instagram_aspect_ratio_unsupported",
+    message: "Instagram rejected this file because its aspect ratio is unsupported. Use a standard Instagram photo crop or a vertical 9:16 video for a Reel, then upload it again. If Facebook was selected too, check its publication status before retrying.",
+  };
   if (code === -2 && Number(error?.metaSubcode) === 2207003) return {
     status: 502,
     code: "meta_media_processing_timeout",

@@ -498,7 +498,6 @@ export async function publishSocialPosts(req, res) {
       output.push(jobs[0]);
     }
     await transaction.commit();
-    if (!scheduledAt) await Promise.all(output.filter((j) => j.status === "queued").map((job) => publishAccountJob({ ...job, business_id: business }, pool(req))));
     const [fresh] = await pool(req).execute(`SELECT id, connection_id, platform, status, scheduled_at, meta_post_id, permalink, error_code, error_message FROM social_publications WHERE business_id = ? AND idempotency_key = ? ORDER BY id`, [business, key]);
     return res.status(scheduledAt ? 202 : 200).json({ success: true, data: fresh.map((row) => ({ ...row, capabilities: socialCapabilities(row.platform, permissions, { permalink: row.permalink }) })) });
   } catch (error) {
@@ -543,9 +542,8 @@ export async function retrySocialPublication(req, res) {
     const [updated] = await pool(req).execute("UPDATE social_publications SET status = 'queued', error_code = NULL, error_message = NULL, started_at = NULL, finished_at = NULL, updated_at = UTC_TIMESTAMP() WHERE id = ? AND business_id = ? AND status = 'failed'", [id, business]);
     if (!updated.affectedRows) return res.status(409).json({ success: false, code: "publication_not_retryable", message: "This publication has already changed state." });
     const [freshRows] = await pool(req).execute("SELECT * FROM social_publications WHERE id = ? AND business_id = ? LIMIT 1", [id, business]);
-    await publishAccountJob(freshRows[0], pool(req));
     const [result] = await pool(req).execute("SELECT id, connection_id, platform, status, scheduled_at, meta_post_id, permalink, error_code, error_message, created_at, updated_at FROM social_publications WHERE id = ? AND business_id = ? LIMIT 1", [id, business]);
-    return res.json({ success: true, data: result[0] });
+    return res.status(202).json({ success: true, data: result[0] });
   } catch (error) { return jsonError(res, error); }
 }
 
@@ -636,7 +634,7 @@ export function startSocialPublishWorker(listTenants, getPool) {
       for (const tenant of await listTenants()) {
         try {
           const tenantPool = await getPool(tenant);
-          const [jobs] = await tenantPool.execute("SELECT * FROM social_publications WHERE status = 'scheduled' AND scheduled_at <= UTC_TIMESTAMP() ORDER BY scheduled_at LIMIT 20");
+          const [jobs] = await tenantPool.execute("SELECT * FROM social_publications WHERE status = 'queued' OR (status = 'scheduled' AND scheduled_at <= UTC_TIMESTAMP()) ORDER BY COALESCE(scheduled_at, created_at) LIMIT 20");
           socialSchemaWarnings.delete(Number(tenant.id));
           for (const job of jobs) await publishAccountJob(job, tenantPool);
         } catch (error) {
