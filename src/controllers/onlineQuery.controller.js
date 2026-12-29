@@ -352,7 +352,7 @@ export async function createOnlineQuery(req, res) {
 }
 
 // Saare admins ko SSE + stored notification + email. Kabhi throw nahi karta.
-async function notifyAdminsOfNewQuery(query) {
+export async function notifyAdminsOfNewQuery(query) {
   const admins = await User.findAll({
     where: { role: "admin", is_active: true, business_id: query.business_id },
     attributes: ["id", "name", "email"],
@@ -419,7 +419,8 @@ export async function getAllOnlineQueries(req, res) {
       params.push(source);
     }
     if (country) {
-      where += ` AND q.preferred_country = ?`;
+      where += ` AND (q.preferred_country = ? OR JSON_CONTAINS(COALESCE(q.preferred_countries, JSON_ARRAY()), JSON_QUOTE(?)))`;
+      params.push(country);
       params.push(country);
     }
     if (start && end) {
@@ -778,6 +779,13 @@ export async function convertQueryToLead(req, res) {
       const fills = {};
       if (!existing.preferred_country && query.preferred_country)
         fills.preferred_country = query.preferred_country;
+      const selectedCountries = Array.isArray(query.preferred_countries)
+        ? query.preferred_countries
+        : (() => { try { const parsed = JSON.parse(query.preferred_countries || "[]"); return Array.isArray(parsed) ? parsed : []; } catch { return []; } })();
+      const existingCountries = Array.isArray(existing.preferred_countries)
+        ? existing.preferred_countries
+        : (() => { try { const parsed = JSON.parse(existing.preferred_countries || "[]"); return Array.isArray(parsed) ? parsed : []; } catch { return []; } })();
+      if (!existingCountries.length && selectedCountries.length) fills.preferred_countries = JSON.stringify(selectedCountries);
       if (!existing.home_address && query.city) fills.home_address = query.city;
 
       if (!existing.english_test_id && query.english_test && !/not\s*yet/i.test(query.english_test)) {
@@ -802,7 +810,8 @@ export async function convertQueryToLead(req, res) {
       // Yahi wo jagah hai jahan counsellor ko nayi dilchaspi dikhti hai, chahe
       // lead ka country column purana hi rahe.
       const linkParts = [];
-      if (query.preferred_country) linkParts.push(`Country: ${query.preferred_country}`);
+      if (selectedCountries.length) linkParts.push(`Countries: ${selectedCountries.join(", ")}`);
+      else if (query.preferred_country) linkParts.push(`Country: ${query.preferred_country}`);
       if (query.course) linkParts.push(`Course: ${query.course}`);
       if (query.english_test)
         linkParts.push(
@@ -916,7 +925,11 @@ export async function convertQueryToLead(req, res) {
     }
 
     const city = body.city ?? query.city;
-    const country = body.country ?? query.preferred_country;
+    const selectedCountries = Array.isArray(query.preferred_countries)
+      ? query.preferred_countries
+      : (() => { try { const parsed = JSON.parse(query.preferred_countries || "[]"); return Array.isArray(parsed) ? parsed : []; } catch { return []; } })();
+    const country = body.country ?? selectedCountries[0] ?? query.preferred_country;
+    const countriesForLead = selectedCountries.length ? selectedCountries : (country ? [String(country).trim()] : []);
 
     const leadData = {
       name: clean.name,
@@ -931,6 +944,7 @@ export async function convertQueryToLead(req, res) {
     if (city && String(city).trim()) leadData.home_address = String(city).trim();
     if (country && String(country).trim())
       leadData.preferred_country = String(country).trim();
+    if (countriesForLead.length) leadData.preferred_countries = JSON.stringify(countriesForLead);
     if (clean.hasEnglishTest) {
       leadData.english_test_id = englishTestId;
       leadData.english_test_overall_score = clean.englishScoreValue;

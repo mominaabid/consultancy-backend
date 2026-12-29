@@ -72,3 +72,28 @@ const response = await drive.files.create({
     driveViewLink: response.data.webViewLink,
   };
 }
+
+export async function uploadPublicImageToDrive(fileBuffer, fileName, mimeType, folderId) {
+  const auth = await getAuth();
+  const drive = google.drive({ version: "v3", auth });
+  const response = await drive.files.create({
+    requestBody: { name: fileName, parents: [folderId] },
+    media: { mimeType, body: Readable.from(fileBuffer) },
+    fields: "id, webViewLink, name",
+    supportsAllDrives: true,
+  });
+  try {
+    await drive.permissions.create({
+      fileId: response.data.id,
+      requestBody: { type: "anyone", role: "reader" },
+      supportsAllDrives: true,
+    });
+  } catch (error) {
+    await drive.files.delete({ fileId: response.data.id, supportsAllDrives: true }).catch(() => {});
+    throw error;
+  }
+  return {
+    driveFileId: response.data.id,
+    driveViewLink: `https://drive.google.com/uc?export=view&id=${encodeURIComponent(response.data.id)}`,
+  };
+}

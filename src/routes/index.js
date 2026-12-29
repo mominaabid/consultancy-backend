@@ -40,6 +40,7 @@ import systemUsersRoutes from "./admin/systemUsers.routes.js";
 import metaLeadAdsRoutes from "./metaLeadAds.routes.js";
 import whatsappWebhookRoutes from "./whatsappWebhook.routes.js";
 import socialRoutes from "./social.routes.js";
+import websiteFormsRoutes, { websiteFormsPublicRoutes } from "./websiteForms.routes.js";
 // ADD THESE ROUTES
 
 // ❌ REMOVE THIS LINE if it exists
@@ -49,6 +50,7 @@ const router = Router();
 
 // --- 1. Public Routes ---
 router.use("/public/queries", tenantContext, publicOnlineQueryRoutes); // Website Apply Now form
+router.use("/public/forms", websiteFormsPublicRoutes);
 router.use("/public/leads", tenantContext, publicLeadRoutes); // Public website lead form
 router.use("/countries", countryRoutes);
 router.use("/cities", cityRoutes);
@@ -80,6 +82,7 @@ router.use("/admin", accessControlRoutes);
 router.use("/admin", systemUsersRoutes);
 router.use("/admin/leads", adminLeadRoutes);
 router.use("/admin/online-queries", adminOnlineQueryRoutes); // module permission controls staff access
+router.use("/admin/website-forms", websiteFormsRoutes);
 // Staff dashboards use explicit online-query mounts so requests cannot fall
 // through to the legacy blanket admin-only handlers mounted under /admin.
 router.use("/counsellor/online-queries", adminOnlineQueryRoutes);

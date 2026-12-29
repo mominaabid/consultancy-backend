@@ -32,10 +32,10 @@ const getUploadsPath = () => {
 };
 
 const UPLOADS_DIR = getUploadsPath();
+const FORM_UPLOADS_DIR = path.join(__dirname, "uploads", "forms");
 
-if (!fs.existsSync(UPLOADS_DIR)) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-}
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(FORM_UPLOADS_DIR, { recursive: true });
 
 const documentsDir = path.join(UPLOADS_DIR, "documents");
 const paymentsDir = path.join(UPLOADS_DIR, "payments");
@@ -67,6 +67,12 @@ app.use(express.json({
   },
 }));
 
+app.use("/uploads/forms", express.static(FORM_UPLOADS_DIR, {
+  dotfiles: "deny",
+  index: false,
+  maxAge: "1d",
+  fallthrough: false,
+}));
 app.use("/uploads", express.static(UPLOADS_DIR));
 
 app.use("/api/v1", routes);
