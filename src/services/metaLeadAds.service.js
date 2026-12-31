@@ -285,14 +285,20 @@ export function extractLeadValues(fieldData = []) {
     if (key && value && !values.has(key)) values.set(key, value.slice(0, 5000));
   }
   const first = (...keys) => keys.map((key) => values.get(key)).find(Boolean) || null;
+  const firstMatching = (patterns) => {
+    for (const [key, value] of values) {
+      if (patterns.some((pattern) => pattern.test(key))) return value;
+    }
+    return null;
+  };
   const combinedName = first("full_name", "name") || [first("first_name", "firstname"), first("last_name", "lastname")].filter(Boolean).join(" ") || null;
   return {
-    name: combinedName?.slice(0, 100) || null,
-    email: first("email", "email_address", "work_email")?.slice(0, 150) || null,
-    phone: first("phone_number", "phone", "mobile_phone", "mobile_number", "whatsapp_number")?.slice(0, 30) || null,
-    city: first("city", "current_city", "town")?.slice(0, 100) || null,
-    preferred_country: first("country", "preferred_country", "destination_country")?.slice(0, 100) || null,
-    course: first("course", "program", "study_program", "degree", "intended_major")?.slice(0, 150) || null,
+    name: (combinedName || firstMatching([/name/]))?.slice(0, 100) || null,
+    email: (first("email", "email_address", "work_email") || firstMatching([/email/]))?.slice(0, 150) || null,
+    phone: (first("phone_number", "phone", "mobile_phone", "mobile_number", "whatsapp_number") || firstMatching([/phone/, /mobile/, /whatsapp/, /contact_number/]))?.slice(0, 30) || null,
+    city: (first("city", "current_city", "town") || firstMatching([/(?:^|_)(?:current_)?city(?:_|$)/, /town/]))?.slice(0, 100) || null,
+    preferred_country: (first("country", "countries", "preferred_country", "preferred_countries", "destination_country", "destination_countries") || firstMatching([/country/, /countries/, /destination/, /study_abroad/, /where.*(?:study|go|travel|apply|move|settle|abroad)/]))?.slice(0, 100) || null,
+    course: (first("course", "program", "study_program", "degree", "intended_major") || firstMatching([/course/, /program/, /major/, /field_of_study/, /subject/, /what.*study/, /study.*(?:course|program|major)/]))?.slice(0, 150) || null,
   };
 }
 

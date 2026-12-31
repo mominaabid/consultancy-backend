@@ -653,11 +653,12 @@ async function processOneMetaEvent(tenant, pool, event) {
       await tx.beginTransaction();
       await tx.execute(
         `INSERT INTO online_queries
-           (business_id, name, email, phone, city, preferred_country, course, message, source, page_url, ip_address, status,
+           (business_id, name, email, phone, city, preferred_country, preferred_countries, course, message, source, page_url, ip_address, status,
             meta_lead_id, meta_page_id, meta_page_name, meta_form_id, meta_ad_id, meta_adgroup_id, meta_created_time, meta_field_data, meta_metadata)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'Facebook', NULL, NULL, 'new', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'Facebook', NULL, NULL, 'new', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          event.business_id, mapped.name, mapped.email, mapped.phone, mapped.city, mapped.preferred_country, mapped.course,
+          event.business_id, mapped.name, mapped.email, mapped.phone, mapped.city, mapped.preferred_country,
+          mapped.preferred_country ? JSON.stringify([mapped.preferred_country]) : null, mapped.course,
           event.meta_lead_id, connection.page_id, connection.page_name, metadata.form_id, metadata.ad_id, metadata.adgroup_id,
           metaCreatedTime || null, JSON.stringify(fieldData), JSON.stringify(metadata),
         ],

@@ -28,8 +28,55 @@ import {
   validateNoDuplicateDegrees,
   handleLeadEducation,
 } from "./lead.controller.js";
+import { extractLeadValues } from "../services/metaLeadAds.service.js";
 
 const { OnlineQuery, Lead, User } = db;
+
+function parsePreferredCountries(value) {
+  if (Array.isArray(value)) {
+    const unique = [];
+    const seen = new Set();
+    for (const item of value) {
+      const country = String(item || "").trim();
+      const key = country.toLocaleLowerCase();
+      if (country && !seen.has(key)) {
+        seen.add(key);
+        unique.push(country);
+      }
+    }
+    return unique;
+  }
+  if (typeof value !== "string" || !value.trim()) return [];
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed)) return parsePreferredCountries(parsed);
+    if (typeof parsed === "string") return parsePreferredCountries(parsed);
+  } catch { /* Older sources may store a plain comma-separated value. */ }
+  return parsePreferredCountries(value.split(/[,;\n]/));
+}
+
+function normalizeOnlineQuery(row) {
+  if (!row) return row;
+  const hydrated = { ...row };
+  if (String(row.source || "").toLowerCase() === "facebook" && row.meta_field_data) {
+    let fieldData = row.meta_field_data;
+    if (typeof fieldData === "string") {
+      try { fieldData = JSON.parse(fieldData); } catch { fieldData = []; }
+    }
+    const mapped = extractLeadValues(fieldData);
+    for (const key of ["name", "email", "phone", "city", "preferred_country", "course"]) {
+      if (!String(hydrated[key] || "").trim() && mapped[key]) hydrated[key] = mapped[key];
+    }
+  }
+  const countries = parsePreferredCountries(hydrated.preferred_countries);
+  hydrated.preferred_countries = countries.length
+    ? countries
+    : parsePreferredCountries(hydrated.preferred_country);
+  if (!String(hydrated.preferred_country || "").trim() && hydrated.preferred_countries.length) {
+    hydrated.preferred_country = hydrated.preferred_countries[0];
+  }
+  return hydrated;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -128,6 +175,12 @@ function validateQueryPayload(body) {
       errors.push(
         `Education #${idx + 1}: year awarded must be between 1950 and ${currentYear}.`
       );
+    }
+    if (edu.completion_month !== undefined && edu.completion_month !== null && edu.completion_month !== "") {
+      const month = Number(edu.completion_month);
+      if (!Number.isInteger(month) || month < 1 || month > 12) {
+        errors.push(`Education #${idx + 1}: completion month must be between 1 and 12.`);
+      }
     }
   });
 
@@ -498,10 +551,11 @@ export async function getAllOnlineQueries(req, res) {
       }
     }
 
+    const hydratedRows = (rows || []).map(normalizeOnlineQuery);
     return res.json({
       success: true,
       data: {
-        queries: rows || [],
+        queries: hydratedRows,
         pagination: {
           total,
           page: parseInt(page),
@@ -585,12 +639,13 @@ export async function getOnlineQueryById(req, res) {
       [req.params.id, ...businessScope(req, "q").params]
     );
 
-    const query = rows?.[0];
-    if (!query) {
+    const rawQuery = rows?.[0];
+    if (!rawQuery) {
       return res
         .status(404)
         .json({ success: false, message: "Online query not found." });
     }
+    const query = normalizeOnlineQuery(rawQuery);
 
     const match = await findMatchingLead(query.email, query.phone, query.business_id);
     const [notes] = await rawDb.query(
@@ -737,12 +792,16 @@ export async function addOnlineQueryNote(req, res) {
 export async function convertQueryToLead(req, res) {
   let conn;
   try {
-    const query = await OnlineQuery.findOne({ where: businessScopedWhere(req, req.params.id) });
-    if (!query) {
+    const queryRecord = await OnlineQuery.findOne({ where: businessScopedWhere(req, req.params.id) });
+    if (!queryRecord) {
       return res
         .status(404)
         .json({ success: false, message: "Online query not found." });
     }
+    // Older Facebook rows may only have Meta's raw field_data populated. Map
+    // those answers before validation, linking, and lead creation as well as
+    // before rendering the table/detail views.
+    const query = normalizeOnlineQuery(queryRecord);
 
     if (query.status === "converted") {
       return res.status(409).json({
@@ -772,20 +831,32 @@ export async function convertQueryToLead(req, res) {
       );
 
       // ── Lead ke KHAALI khane query se bhar do ──
-      // Jo field lead par pehle se bhara hai usay haath nahi lagate: agar lead
-      // "UK" keh rahi hai aur nayi query "Canada", to UK wahin rehta hai aur
-      // Canada neeche activity note me darj ho jata hai. Overwrite karne se
-      // ghalti se link karne par asli maloomat zaya ho jati.
+      // Keep the lead's existing country choices, then append unique countries
+      // from this query. For the remaining fields, only fill values that are
+      // currently empty so linking cannot overwrite existing lead data.
       const fills = {};
-      if (!existing.preferred_country && query.preferred_country)
-        fills.preferred_country = query.preferred_country;
-      const selectedCountries = Array.isArray(query.preferred_countries)
-        ? query.preferred_countries
-        : (() => { try { const parsed = JSON.parse(query.preferred_countries || "[]"); return Array.isArray(parsed) ? parsed : []; } catch { return []; } })();
-      const existingCountries = Array.isArray(existing.preferred_countries)
-        ? existing.preferred_countries
-        : (() => { try { const parsed = JSON.parse(existing.preferred_countries || "[]"); return Array.isArray(parsed) ? parsed : []; } catch { return []; } })();
-      if (!existingCountries.length && selectedCountries.length) fills.preferred_countries = JSON.stringify(selectedCountries);
+      if (!String(existing.name || "").trim() && query.name) fills.name = query.name;
+      if (!String(existing.email || "").trim() && query.email) fills.email = query.email;
+      if (!String(existing.phone || "").trim() && query.phone) fills.phone = query.phone;
+      const selectedCountries = parsePreferredCountries([
+        ...parsePreferredCountries(query.preferred_countries),
+        ...parsePreferredCountries(query.preferred_country),
+        ...parsePreferredCountries(body.preferred_countries),
+        ...parsePreferredCountries(body.country),
+      ]);
+      const storedCountryList = parsePreferredCountries(existing.preferred_countries);
+      const existingCountries = parsePreferredCountries([
+        ...storedCountryList,
+        ...parsePreferredCountries(existing.preferred_country),
+      ]);
+      const mergedCountries = parsePreferredCountries([...existingCountries, ...selectedCountries]);
+      const existingCountryText = String(existing.preferred_country || "").trim();
+      const countryListsMatch = mergedCountries.length === storedCountryList.length
+        && mergedCountries.every((country, index) => country.toLocaleLowerCase() === storedCountryList[index]?.toLocaleLowerCase());
+      if (mergedCountries.length && (mergedCountries.join(", ") !== existingCountryText || !countryListsMatch)) {
+        fills.preferred_country = mergedCountries.join(", ");
+        fills.preferred_countries = JSON.stringify(mergedCountries);
+      }
       if (!existing.home_address && query.city) fills.home_address = query.city;
 
       if (!existing.english_test_id && query.english_test && !/not\s*yet/i.test(query.english_test)) {
@@ -798,6 +869,32 @@ export async function convertQueryToLead(req, res) {
       }
 
       const filledLabels = Object.keys(fills);
+      let educationAdded = false;
+      const degreeYear = Number(query.degree_year);
+      if (query.last_degree && Number.isInteger(degreeYear) && degreeYear >= 1950 && degreeYear <= new Date().getFullYear()) {
+        const degreeId = await resolveConfigId("degree_type", String(query.last_degree).trim());
+        if (degreeId) {
+          const [existingEducation] = await rawDb.query(
+            `SELECT le.id, le.degree_id, le.year_awarded, cv.name AS degree_name
+               FROM lead_educations le
+               LEFT JOIN config_values cv ON cv.id = le.degree_id
+              WHERE le.lead_id = ?`,
+            [existing.id],
+          );
+          const alreadyPresent = (existingEducation || []).some((item) =>
+            (Number(item.degree_id) === Number(degreeId) || String(item.degree_name || "").trim().toLowerCase() === String(query.last_degree).trim().toLowerCase())
+            && Number(item.year_awarded) === degreeYear,
+          );
+          if (!alreadyPresent) {
+            await rawDb.query(
+              `INSERT INTO lead_educations (lead_id, degree_id, year_awarded, grades_cgpa, board_university)
+               VALUES (?, ?, ?, ?, ?)`,
+              [existing.id, degreeId, degreeYear, query.degree_grades || null, query.degree_university || null],
+            );
+            educationAdded = true;
+          }
+        }
+      }
       if (filledLabels.length > 0) {
         const setSql = filledLabels.map((k) => `${k} = ?`).join(", ");
         await rawDb.query(`UPDATE leads SET ${setSql} WHERE id = ?`, [
@@ -825,6 +922,8 @@ export async function convertQueryToLead(req, res) {
             query.degree_year ? ` (${query.degree_year})` : ""
           }`
         );
+      if (query.degree_grades) linkParts.push(`Grades / GPA: ${query.degree_grades}`);
+      if (query.degree_university) linkParts.push(`Board / University: ${query.degree_university}`);
       if (query.city) linkParts.push(`City: ${query.city}`);
       if (query.message) linkParts.push(`Message: ${query.message}`);
 
@@ -834,8 +933,8 @@ export async function convertQueryToLead(req, res) {
         note:
           `Linked Online Query #${query.id} (${query.email}) — no new lead created.` +
           (linkParts.length > 0 ? ` · ${linkParts.join(" · ")}` : "") +
-          (filledLabels.length > 0
-            ? ` · Filled empty lead fields: ${filledLabels.join(", ")}.`
+          (filledLabels.length > 0 || educationAdded
+            ? ` · Updated lead fields: ${[...filledLabels, ...(educationAdded ? ["education"] : [])].join(", ")}.`
             : ""),
         performedBy: req.user.id,
         performedByRole: req.user.role,
@@ -912,6 +1011,7 @@ export async function convertQueryToLead(req, res) {
           ? Number(edu.degree_id)
           : await resolveConfigId("degree_type", String(edu.degree).trim()),
         year_awarded: Number(edu.year_awarded),
+        completion_month: edu.completion_month ? Number(edu.completion_month) : null,
         grades_cgpa: edu.grades_cgpa ? String(edu.grades_cgpa).trim() : null,
         board_university: edu.board_university
           ? String(edu.board_university).trim()
@@ -925,11 +1025,15 @@ export async function convertQueryToLead(req, res) {
     }
 
     const city = body.city ?? query.city;
-    const selectedCountries = Array.isArray(query.preferred_countries)
-      ? query.preferred_countries
-      : (() => { try { const parsed = JSON.parse(query.preferred_countries || "[]"); return Array.isArray(parsed) ? parsed : []; } catch { return []; } })();
-    const country = body.country ?? selectedCountries[0] ?? query.preferred_country;
-    const countriesForLead = selectedCountries.length ? selectedCountries : (country ? [String(country).trim()] : []);
+    const queryCountries = parsePreferredCountries(query.preferred_countries);
+    const bodyCountries = parsePreferredCountries(body.preferred_countries);
+    const countryTextCountries = parsePreferredCountries(body.country);
+    const countriesForLead = Array.isArray(body.preferred_countries)
+      ? bodyCountries
+      : countryTextCountries.length
+      ? countryTextCountries
+      : queryCountries;
+    const country = countriesForLead[0] || (Array.isArray(body.preferred_countries) ? null : body.country || query.preferred_country);
 
     const leadData = {
       name: clean.name,
@@ -965,12 +1069,13 @@ export async function convertQueryToLead(req, res) {
 
     for (const edu of educationRows) {
       await conn.query(
-        `INSERT INTO lead_educations (lead_id, degree_id, year_awarded, grades_cgpa, board_university)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO lead_educations (lead_id, degree_id, year_awarded, completion_month, grades_cgpa, board_university)
+         VALUES (?, ?, ?, ?, ?, ?)`,
         [
           leadId,
           edu.degree_id,
           edu.year_awarded,
+          edu.completion_month,
           edu.grades_cgpa,
           edu.board_university,
         ]

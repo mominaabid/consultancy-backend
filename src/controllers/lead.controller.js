@@ -17,6 +17,7 @@ import { storeNotification } from "../utils/notificationHelper.js";
 import { assertStudentEmailAvailable, findOrCreateStudentAccount } from "../services/studentAccount.service.js";
 import { businessScope, businessScopedWhere } from "../utils/businessScope.js";
 import { getOrSyncConversation } from "./chat.controller.js";
+import { maturitySqlPredicate } from "../config/leadMaturity.js";
 
 const { Lead, User, LeadEducation } = db;
 const findLeadForUser = async (req, id, { includeUnassignedOfficerLeads = false } = {}) => {
@@ -198,10 +199,23 @@ export async function handleLeadEducation(leadId, educationArray, transaction = 
   if (!educationArray || !Array.isArray(educationArray)) return;
   await rawDb.query("DELETE FROM lead_educations WHERE lead_id = ?", [leadId]);
   if (!educationArray.length) return;
-  const values = educationArray.map((edu) => [leadId, edu.degree_id || edu.degree, edu.year_awarded, edu.grades_cgpa || null, edu.board_university || null]);
-  const placeholders = values.map(() => "(?, ?, ?, ?, ?)").join(", ");
+  const values = educationArray.map((edu) => {
+    const rawMonth = edu.completion_month;
+    const completionMonth = rawMonth === "" || rawMonth === null || rawMonth === undefined
+      ? null
+      : Number(rawMonth);
+    return [
+      leadId,
+      edu.degree_id || edu.degree,
+      edu.year_awarded,
+      Number.isInteger(completionMonth) && completionMonth >= 1 && completionMonth <= 12 ? completionMonth : null,
+      edu.grades_cgpa || null,
+      edu.board_university || null,
+    ];
+  });
+  const placeholders = values.map(() => "(?, ?, ?, ?, ?, ?)").join(", ");
   await rawDb.query(
-    `INSERT INTO lead_educations (lead_id, degree_id, year_awarded, grades_cgpa, board_university) VALUES ${placeholders}`,
+    `INSERT INTO lead_educations (lead_id, degree_id, year_awarded, completion_month, grades_cgpa, board_university) VALUES ${placeholders}`,
     values.flat(),
   );
 }
@@ -511,6 +525,9 @@ export async function createLead(req, res) {
 export async function getAllLeads(req, res) {
   try {
     const { page = 1, limit = 10, search, status, counsellor_id, source_id, start, end } = req.query;
+    const maturity = ["mature", "not_mature"].includes(String(req.query.maturity || "").toLowerCase())
+      ? String(req.query.maturity).toLowerCase()
+      : "all";
     const offset = (page - 1) * limit;
 
     let officerId = null;
@@ -521,133 +538,121 @@ export async function getAllLeads(req, res) {
       );
       officerId = officers?.[0]?.id || null;
     }
-    
-    // Student profile initialization historically created extra lead rows
-    // with a NULL business_id. Keep the real business-owned student record in
-    // boards and searches, while leaving the legacy rows available for audit.
-    const duplicateStudentFilter = `
-      AND NOT (
-        l.business_id IS NULL AND l.user_id IS NOT NULL AND EXISTS (
-          SELECT 1 FROM leads canonical
-          WHERE canonical.user_id = l.user_id
-            AND canonical.business_id IS NOT NULL
-            AND canonical.is_deleted = 0
+
+    const scope = businessScope(req, "l");
+    const where = [
+      "l.is_deleted = 0",
+      `(${scope.sql})`,
+      `NOT (l.business_id IS NULL AND l.user_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM leads canonical
+        WHERE canonical.user_id = l.user_id
+          AND canonical.business_id IS NOT NULL
+          AND canonical.is_deleted = 0
+      ))`,
+    ];
+    const filterParams = [...scope.params];
+
+    if (req.user.role === "processing_officer") {
+      where.push(officerId ? "l.assigned_processing_officer_id = ?" : "1 = 0");
+      if (officerId) filterParams.push(officerId);
+    }
+    if (search) {
+      const searchResult = buildSearchConditions(search);
+      where.push(searchResult.sql.replace(/^\s*AND\s+/i, ""));
+      filterParams.push(...searchResult.params);
+    }
+    if (status) {
+      where.push("l.status = ?");
+      filterParams.push(status);
+    }
+    if (counsellor_id) {
+      where.push("l.counsellor_id = ?");
+      filterParams.push(counsellor_id);
+    }
+    if (source_id) {
+      where.push("l.source_id = ?");
+      filterParams.push(source_id);
+    }
+    if (start && end) {
+      where.push("l.created_at BETWEEN ? AND ?");
+      filterParams.push(new Date(start), new Date(end));
+    }
+    if (req.user.role === "counsellor") {
+      const [counsellorRows] = await rawDb.query(
+        "SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0",
+        [req.user.id],
+      );
+      if (counsellorRows?.length) {
+        where.push("l.counsellor_id = ?");
+        filterParams.push(counsellorRows[0].id);
+      } else {
+        where.push("1 = 0");
+      }
+    }
+
+    const maturityPredicate = maturitySqlPredicate();
+    if (maturity === "mature") {
+      where.push(maturityPredicate);
+    } else if (maturity === "not_mature") {
+      where.push("l.status IN ('new', 'contacted', 'counseling')");
+      where.push(`NOT ${maturityPredicate}`);
+    }
+
+    const joins = `
+      LEFT JOIN config_values english_test
+        ON l.english_test_id = english_test.id AND english_test.type = 'english_test_type'
+      LEFT JOIN lead_educations maturity_education
+        ON maturity_education.id = (
+          SELECT latest_education.id
+          FROM lead_educations latest_education
+          WHERE latest_education.lead_id = l.id
+          ORDER BY latest_education.year_awarded DESC,
+            latest_education.completion_month DESC,
+            latest_education.id DESC
+          LIMIT 1
         )
-      )`;
-    let sql = `
-      SELECT 
-        l.*, 
-        u.name as counsellor_name,
-        c.name as source_name,
-        english_test.name as english_test_name,
+    `;
+    const whereSql = where.map((condition) => `(${condition})`).join(" AND ");
+    const [countResult] = await rawDb.query(
+      `SELECT COUNT(*) AS total FROM leads l ${joins} WHERE ${whereSql}`,
+      filterParams,
+    );
+    const total = countResult[0]?.total || 0;
+
+    const maturityPredicateForSelect = maturitySqlPredicate();
+    const sql = `
+      SELECT
+        l.*,
+        u.name AS counsellor_name,
+        c.name AS source_name,
+        english_test.name AS english_test_name,
+        CASE WHEN ${maturityPredicateForSelect} THEN 1 ELSE 0 END AS is_mature,
         education.education
       FROM leads l
       LEFT JOIN counsellors cc ON l.counsellor_id = cc.id AND cc.is_deleted = 0
       LEFT JOIN users u ON cc.user_id = u.id AND u.is_deleted = 0
       LEFT JOIN config_values c ON l.source_id = c.id
-      LEFT JOIN config_values english_test ON l.english_test_id = english_test.id AND english_test.type = 'english_test_type'
+      ${joins}
       LEFT JOIN (
         SELECT
           le.lead_id,
-          GROUP_CONCAT(
-            JSON_OBJECT(
-              'id', le.id,
-              'degree_id', le.degree_id,
-              'degree', cv.name,
-              'year_awarded', le.year_awarded,
-              'grades_cgpa', le.grades_cgpa,
-              'board_university', le.board_university
-            )
-          ) AS education
+          GROUP_CONCAT(JSON_OBJECT(
+            'id', le.id,
+            'degree_id', le.degree_id,
+            'degree', cv.name,
+            'year_awarded', le.year_awarded,
+            'completion_month', le.completion_month,
+            'grades_cgpa', le.grades_cgpa,
+            'board_university', le.board_university
+          )) AS education
         FROM lead_educations le
         LEFT JOIN config_values cv ON le.degree_id = cv.id
         GROUP BY le.lead_id
       ) education ON education.lead_id = l.id
-      WHERE l.is_deleted = 0 AND ${businessScope(req, "l").sql}
-        ${duplicateStudentFilter}
+      WHERE ${whereSql}
+      ORDER BY l.created_at DESC LIMIT ? OFFSET ?
     `;
-    const params = businessScope(req, "l").params;
-
-    if (req.user.role === "processing_officer") {
-      sql += officerId ? " AND l.assigned_processing_officer_id = ?" : " AND 1 = 0";
-      if (officerId) params.push(officerId);
-    }
-    
-    if (search) {
-      const searchResult = buildSearchConditions(search);
-      sql += ` ${searchResult.sql}`;
-      params.push(...searchResult.params);
-    }
-    
-    if (status) {
-      sql += ` AND l.status = ?`;
-      params.push(status);
-    }
-    
-    if (counsellor_id) {
-      sql += ` AND l.counsellor_id = ?`;
-      params.push(counsellor_id);
-    }
-    
-    if (source_id) {
-      sql += ` AND l.source_id = ?`;
-      params.push(source_id);
-    }
-    
-    if (start && end) {
-      sql += ` AND l.created_at BETWEEN ? AND ?`;
-      params.push(new Date(start), new Date(end));
-    }
-    
-    // ✅ FIX: For counsellor, get their counsellor table ID
-    if (req.user.role === "counsellor") {
-      // Get the counsellor's ID from the counsellors table
-      const [counsellorRows] = await rawDb.query(
-        'SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0',
-        [req.user.id]
-      );
-      
-      if (counsellorRows && counsellorRows.length > 0) {
-        const counsellorTableId = counsellorRows[0].id;
-        sql += ` AND l.counsellor_id = ?`;
-        params.push(counsellorTableId);
-      } else {
-        // If no counsellor record, return no leads
-        sql += ` AND 1 = 0`;
-      }
-    }
-    
-    const countScope = businessScope(req, "l");
-    let countSql = `SELECT COUNT(*) as total FROM leads l WHERE l.is_deleted = 0 AND ${countScope.sql} ${duplicateStudentFilter}`;
-    const countParams = [...countScope.params];
-
-    if (req.user.role === "processing_officer") {
-      countSql += officerId ? " AND l.assigned_processing_officer_id = ?" : " AND 1 = 0";
-      if (officerId) countParams.push(officerId);
-    }
-    
-    // ✅ FIX: Also fix the count query
-    if (req.user.role === "counsellor") {
-      const [counsellorRows] = await rawDb.query(
-        'SELECT id FROM counsellors WHERE user_id = ? AND is_deleted = 0',
-        [req.user.id]
-      );
-      
-      if (counsellorRows && counsellorRows.length > 0) {
-        const counsellorTableId = counsellorRows[0].id;
-        countSql += ` AND l.counsellor_id = ?`;
-        countParams.push(counsellorTableId);
-      } else {
-        countSql += ` AND 1 = 0`;
-      }
-    }
-    
-    const [countResult] = await rawDb.query(countSql, countParams);
-    const total = countResult[0]?.total || 0;
-    
-    sql += ` ORDER BY l.created_at DESC LIMIT ? OFFSET ?`;
-    params.push(parseInt(limit), parseInt(offset));
-    
+    const params = [...filterParams, parseInt(limit), parseInt(offset)];
     const [result] = await rawDb.query(sql, params);
     const leads = result || [];
     
