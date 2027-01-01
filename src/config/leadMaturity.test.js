@@ -18,6 +18,7 @@ const baseLead = {
 test("grade thresholds accept the exact CGPA and percentage boundaries only", () => {
   assert.equal(gradeMeetsMaturityThreshold("3.0"), true);
   assert.equal(gradeMeetsMaturityThreshold("3.0/4"), true);
+  assert.equal(gradeMeetsMaturityThreshold("3.4/4.0"), true);
   assert.equal(gradeMeetsMaturityThreshold("70%"), true);
   assert.equal(gradeMeetsMaturityThreshold("2.99"), false);
   assert.equal(gradeMeetsMaturityThreshold("69.99%"), false);

@@ -57,11 +57,11 @@ async function ensurePublicKey(tenantDb, businessId) {
 
 function publicApiBaseUrl(req) {
   const requestOrigin = req?.get?.("host") ? `${req.protocol}://${req.get("host")}` : `http://localhost:${process.env.PORT || 3001}`;
-  const configured = String(
+  let configured = String(
     process.env.PUBLIC_API_BASE_URL
-      || (process.env.NODE_ENV === "production" ? process.env.BASE_URL : "")
-      || requestOrigin,
+      || (process.env.NODE_ENV === "production" ? "https://backend.educatia.pk/api/v1" : requestOrigin),
   ).replace(/\/+$/, "");
+  if (process.env.NODE_ENV === "production") configured = configured.replace(/^http:\/\//i, "https://");
   return /\/api\/v1$/i.test(configured) ? configured : `${configured}/api/v1`;
 }
 
@@ -292,8 +292,8 @@ export async function submitPublicWebsiteForm(req, res) {
     const name = cleanText(body.name, 100);
     const email = cleanText(body.email, 150).toLowerCase();
     const rawPhone = cleanText(body.phone, 30);
-    const mobileDigits = normalizePakistaniMobile(rawPhone);
-    const phone = `+92 ${mobileDigits}`;
+    const phoneDigits = normalizePhone(rawPhone);
+    const phone = phoneDigits.startsWith("92") ? `+92 ${phoneDigits.slice(2)}` : `+${phoneDigits}`;
     const city = cleanText(body.city, 100);
     const course = cleanText(body.course, 150);
     const degree = cleanText(body.degree, 100);
@@ -308,7 +308,11 @@ export async function submitPublicWebsiteForm(req, res) {
     const errors = [];
     if (!validName(name)) errors.push("Enter a valid full name.");
     if (!/^[^\s@]+@([^\s@.,]+\.)+[^\s@.,]{2,}$/.test(email)) errors.push("Enter a valid email address.");
-    if (!/^3\d{9}$/.test(mobileDigits)) errors.push("Enter a valid Pakistani mobile number with 10 digits after +92.");
+    if (phoneDigits.startsWith("92")) {
+      if (!/^923\d{9}$/.test(phoneDigits)) errors.push("Enter a valid Pakistan mobile number with 10 digits after +92.");
+    } else if (phoneDigits.length < 7 || phoneDigits.length > 15) {
+      errors.push("Enter a valid phone number with 7 to 15 digits.");
+    }
     if (!city || city.length > 100) errors.push("City is required.");
     if (!countryIds.length && !countryNamesRequested.length) errors.push("Choose at least one valid destination country.");
     if (!degree || degree.length > 100) errors.push("Highest degree is required.");

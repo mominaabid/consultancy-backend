@@ -529,6 +529,10 @@ export async function getAllLeads(req, res) {
       ? String(req.query.maturity).toLowerCase()
       : "all";
     const offset = (page - 1) * limit;
+    const [completionMonthColumns] = await rawDb.query(
+      "SHOW COLUMNS FROM lead_educations LIKE 'completion_month'",
+    );
+    const hasCompletionMonth = completionMonthColumns.length > 0;
 
     let officerId = null;
     if (req.user.role === "processing_officer") {
@@ -590,7 +594,10 @@ export async function getAllLeads(req, res) {
       }
     }
 
-    const maturityPredicate = maturitySqlPredicate();
+    // Older databases may not have the optional completion_month column yet.
+    // Keep the ordinary lead list usable; without a month, no lead can qualify
+    // as mature under the maturity rules.
+    const maturityPredicate = hasCompletionMonth ? maturitySqlPredicate() : "1 = 0";
     if (maturity === "mature") {
       where.push(maturityPredicate);
     } else if (maturity === "not_mature") {
@@ -607,7 +614,7 @@ export async function getAllLeads(req, res) {
           FROM lead_educations latest_education
           WHERE latest_education.lead_id = l.id
           ORDER BY latest_education.year_awarded DESC,
-            latest_education.completion_month DESC,
+            ${hasCompletionMonth ? "latest_education.completion_month DESC," : ""}
             latest_education.id DESC
           LIMIT 1
         )
@@ -619,7 +626,7 @@ export async function getAllLeads(req, res) {
     );
     const total = countResult[0]?.total || 0;
 
-    const maturityPredicateForSelect = maturitySqlPredicate();
+    const maturityPredicateForSelect = maturityPredicate;
     const sql = `
       SELECT
         l.*,
@@ -641,7 +648,7 @@ export async function getAllLeads(req, res) {
             'degree_id', le.degree_id,
             'degree', cv.name,
             'year_awarded', le.year_awarded,
-            'completion_month', le.completion_month,
+            'completion_month', ${hasCompletionMonth ? "le.completion_month" : "NULL"},
             'grades_cgpa', le.grades_cgpa,
             'board_university', le.board_university
           )) AS education

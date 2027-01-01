@@ -42,7 +42,7 @@ export function gradeMeetsMaturityThreshold(rawGrade) {
   const percentage = grade.match(/^(\d+(?:\.\d+)?)\s*%$/);
   if (percentage) return Number(percentage[1]) >= LEAD_MATURITY_THRESHOLDS.minimumPercentage;
 
-  const cgpa = grade.match(/^(\d+(?:\.\d+)?)(?:\s*\/\s*4)?$/);
+  const cgpa = grade.match(/^(\d+(?:\.\d+)?)(?:\s*\/\s*4(?:\.0)?)?$/);
   if (!cgpa) return false;
   const value = Number(cgpa[1]);
   return value >= LEAD_MATURITY_THRESHOLDS.minimumCgpa && value <= LEAD_MATURITY_THRESHOLDS.cgpaScale;
@@ -124,7 +124,7 @@ export function maturitySqlPredicate(leadAlias = "l", educationAlias = "maturity
     AND (
       (${grade} REGEXP '^[0-9]+([.][0-9]+)?[[:space:]]*%$'
         AND CAST(${grade} AS DECIMAL(7,2)) >= ${thresholds.minimumPercentage})
-      OR (${grade} REGEXP '^[0-9]+([.][0-9]+)?([[:space:]]*/[[:space:]]*4)?$'
+      OR (${grade} REGEXP '^[0-9]+([.][0-9]+)?([[:space:]]*/[[:space:]]*4([.]0)?)?$'
         AND CAST(${grade} AS DECIMAL(7,2)) >= ${thresholds.minimumCgpa}
         AND CAST(${grade} AS DECIMAL(7,2)) <= ${thresholds.cgpaScale})
     )
