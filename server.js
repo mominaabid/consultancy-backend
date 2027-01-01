@@ -19,6 +19,7 @@ import staffSocketManager from "./src/services/socket.service.js";
 import { checkChatbotStartup } from "./src/services/chatbot.service.js";
 import { startMetaLeadAdsWorker } from "./src/controllers/metaLeadAds.controller.js";
 import { startSocialPublishWorker } from "./src/controllers/social.controller.js";
+import { startEmailCampaignWorker } from "./src/controllers/emailCampaigns.controller.js";
 import { listActiveTenants, getTenantPool } from "./src/config/tenantDatabase.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -86,6 +87,7 @@ async function start() {
     await checkChatbotStartup();
     startMetaLeadAdsWorker();
     startSocialPublishWorker(listActiveTenants, getTenantPool);
+    startEmailCampaignWorker();
 
     server.listen(PORT, "0.0.0.0", () => {
       console.log(`🚀 Server running on port ${PORT}`);

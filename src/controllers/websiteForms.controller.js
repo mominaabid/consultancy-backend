@@ -376,10 +376,10 @@ export async function submitPublicWebsiteForm(req, res) {
         `INSERT INTO online_queries
           (name, email, phone, city, preferred_country, preferred_countries, course, message,
            english_test, english_test_score, last_degree, degree_year, degree_grades, degree_university,
-           source, page_url, ip_address, status, business_id, is_deleted)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Website Form', ?, ?, 'new', ?, 0)`,
+           source, page_url, ip_address, status, business_id, is_deleted, email_marketing_consent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Website Form', ?, ?, 'new', ?, 0, ?)`,
         [name, email, phone, city, countryNames[0], JSON.stringify(countryNames), course || null, message,
-          selectedTest, score, selectedDegree, year, grades || null, university || null, pageUrl, ip, context.businessId],
+          selectedTest, score, selectedDegree, year, grades || null, university || null, pageUrl, ip, context.businessId, body.email_marketing_consent === true ? 1 : 0],
       );
       const [[query]] = await context.tenant.db.execute("SELECT * FROM online_queries WHERE id = ? AND business_id = ?", [result.insertId, context.businessId]);
       notifyAdminsOfNewQuery(query).catch((error) => console.error("Website form notification failed:", error));

@@ -41,6 +41,7 @@ import metaLeadAdsRoutes from "./metaLeadAds.routes.js";
 import whatsappWebhookRoutes from "./whatsappWebhook.routes.js";
 import socialRoutes from "./social.routes.js";
 import websiteFormsRoutes, { websiteFormsPublicRoutes } from "./websiteForms.routes.js";
+import campaignRoutes from "./campaigns.routes.js";
 // ADD THESE ROUTES
 
 // ❌ REMOVE THIS LINE if it exists
@@ -83,6 +84,7 @@ router.use("/admin", systemUsersRoutes);
 router.use("/admin/leads", adminLeadRoutes);
 router.use("/admin/online-queries", adminOnlineQueryRoutes); // module permission controls staff access
 router.use("/admin/website-forms", websiteFormsRoutes);
+router.use("/campaigns", campaignRoutes);
 // Staff dashboards use explicit online-query mounts so requests cannot fall
 // through to the legacy blanket admin-only handlers mounted under /admin.
 router.use("/counsellor/online-queries", adminOnlineQueryRoutes);

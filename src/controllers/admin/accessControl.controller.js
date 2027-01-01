@@ -6,12 +6,12 @@ const ROLE_MODULES = {
   counsellor: [
     "dashboard", "online_queries", "leads", "applications",
     "accounts", "chats", "staff_hub",
-    "countries", "cities", "universities", "misc_config", "ai_management",
+    "countries", "cities", "universities", "misc_config", "ai_management", "campaigns",
   ],
   processing_officer: [
     "dashboard", "online_queries", "leads", "applications",
     "accounts", "chats", "staff_hub",
-    "countries", "cities", "universities", "misc_config", "ai_management",
+    "countries", "cities", "universities", "misc_config", "ai_management", "campaigns",
   ],
 };
 
