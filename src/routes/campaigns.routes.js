@@ -5,7 +5,7 @@ import role from "../middleware/role.middleware.js";
 import { requireModule } from "../controllers/admin/accessControl.controller.js";
 import {
   campaignAction, campaignClick, campaignReports, deleteEmailTemplate, disconnectEmail,
-  getCampaign, getEmailConnection, listCampaigns, previewCampaignAudience,
+  getCampaign, getCampaignAttachment, getEmailConnection, listCampaigns, previewCampaignAudience,
   listEmailTemplates, saveCampaign, saveEmailTemplate, sendCampaignTest, testAndSaveEmailConnection, unsubscribe,
 } from "../controllers/emailCampaigns.controller.js";
 
@@ -62,6 +62,7 @@ router.post("/audience/preview", previewCampaignAudience);
 router.get("/", listCampaigns);
 router.post("/", parseCampaignUpload, saveCampaign);
 router.post("/test", parseCampaignUpload, sendCampaignTest);
+router.get("/:id/attachments/:attachmentId", getCampaignAttachment);
 router.get("/:id", getCampaign);
 router.put("/:id", parseCampaignUpload, saveCampaign);
 router.post("/:id/:action", campaignAction);

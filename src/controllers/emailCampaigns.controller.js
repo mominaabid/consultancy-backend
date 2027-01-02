@@ -87,7 +87,7 @@ const FILTER_KEYS = new Set(["source", "status", "country", "city", "course", "d
 function cleanFilters(input = {}) {
   const result = {};
   for (const key of FILTER_KEYS) if (Array.isArray(input[key])) result[key] = [...new Set(input[key].map((v) => String(v).trim()).filter(Boolean).slice(0, 100))];
-  if (input.score_min !== undefined && Number.isFinite(Number(input.score_min))) result.score_min = Math.max(0, Number(input.score_min));
+  if (input.score_min !== undefined && Number.isFinite(Number(input.score_min)) && Number(input.score_min) > 0) result.score_min = Number(input.score_min);
   if (input.date_from && /^\d{4}-\d\d-\d\d$/.test(input.date_from)) result.date_from = input.date_from;
   if (input.date_to && /^\d{4}-\d\d-\d\d$/.test(input.date_to)) result.date_to = input.date_to;
   if (Array.isArray(input.excluded_emails)) result.excluded_emails = [...new Set(input.excluded_emails.map(normalizeEmail).filter(isValidEmail).slice(0, 20_000))];
@@ -127,7 +127,12 @@ async function audienceRows(pool, id) {
     if (typeof countries === "string") {
       try { countries = JSON.parse(countries); } catch { countries = countries.split(","); }
     }
-    return { ...row, countries: [...new Set([row.country, ...(Array.isArray(countries) ? countries : [])].map((value) => String(value || "").trim()).filter(Boolean))] };
+    const degree = String(row.degree || "").trim();
+    return {
+      ...row,
+      degree: degree && degree !== "?" ? degree : null,
+      countries: [...new Set([row.country, ...(Array.isArray(countries) ? countries : [])].map((value) => String(value || "").trim()).filter(Boolean))],
+    };
   });
 }
 
@@ -187,7 +192,7 @@ export async function listCampaigns(req, res) {
   try {
     const [rows] = await db(req).execute(
       `SELECT c.id,c.name,c.description,c.campaign_type,c.subject,c.status,c.schedule_at,c.timezone,c.last_error_code,c.created_at,
-        COUNT(r.id) AS audience_count,
+        COUNT(DISTINCT r.recipient_key) AS audience_count,
         SUM(r.status='sent') AS sent_count,SUM(r.status='failed') AS failed_count,SUM(r.clicked_at IS NOT NULL) AS clicked_count,SUM(r.status='unsubscribed') AS unsubscribed_count,
         (SELECT COUNT(*) FROM email_campaign_attachments a WHERE a.business_id=c.business_id AND a.campaign_id=c.id) AS attachment_count
        FROM email_campaigns c LEFT JOIN email_campaign_recipients r ON r.campaign_id=c.id AND r.business_id=c.business_id
@@ -203,6 +208,21 @@ export async function getCampaign(req, res) {
     const [recipients] = await db(req).execute("SELECT id,email,recipient_name,status,source_type,source_id,step_no,attempts,error_code,sent_at,clicked_at,unsubscribed_at FROM email_campaign_recipients WHERE campaign_id=? AND business_id=? ORDER BY id DESC LIMIT 1000", [campaign.id, businessId(req)]);
     const [attachments] = await db(req).execute("SELECT id,file_name,mime_type,file_size FROM email_campaign_attachments WHERE campaign_id=? AND business_id=? ORDER BY id", [campaign.id, businessId(req)]);
     return res.json({ success: true, data: { ...campaign, attachments, recipients } });
+  } catch (error) { return fail(res, error); }
+}
+
+export async function getCampaignAttachment(req, res) {
+  try {
+    const [[attachment]] = await db(req).execute(
+      "SELECT file_name,mime_type,file_data FROM email_campaign_attachments WHERE id=? AND campaign_id=? AND business_id=? LIMIT 1",
+      [req.params.attachmentId, req.params.id, businessId(req)],
+    );
+    if (!attachment) return res.status(404).json({ success: false, message: "Campaign attachment not found." });
+    res.setHeader("Content-Type", attachment.mime_type || "application/octet-stream");
+    res.setHeader("Content-Disposition", `inline; filename="${safeAttachmentName(attachment.file_name)}"; filename*=UTF-8''${encodeURIComponent(attachment.file_name)}`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
+    return res.send(attachment.file_data);
   } catch (error) { return fail(res, error); }
 }
 
@@ -377,7 +397,19 @@ export async function saveEmailTemplate(req, res) {
     }
     const [result] = await db(req).execute("INSERT INTO email_templates (business_id,name,subject,html_body,text_body,fallback_values,branding,created_by) VALUES (?,?,?,?,?,?,?,?)", [businessId(req),name,subject,html,text,JSON.stringify(fallbackValues),JSON.stringify(branding),req.user.id]);
     return res.status(201).json({ success:true,data:{ id:result.insertId,name,subject,html_body:html,text_body:text,fallback_values:fallbackValues,branding } });
-  } catch (error) { return fail(res,error); }
+  } catch (error) {
+    // Keep database/schema failures from being reported as SMTP failures. Template
+    // persistence does not send email, and visual metadata requires the additive
+    // tenant migration introduced for fallback values and branding.
+    const missingTemplateSchema = ["ER_BAD_FIELD_ERROR", "ER_NO_SUCH_TABLE"].includes(String(error?.code || ""));
+    return res.status(500).json({
+      success: false,
+      code: missingTemplateSchema ? "email_template_schema_missing" : "email_template_save_failed",
+      message: missingTemplateSchema
+        ? "Email template storage is missing its visual metadata columns. Apply migrations/20270102_email_template_visual_metadata.sql to this tenant database, then try again."
+        : "Could not save the email template. Please try again.",
+    });
+  }
 }
 
 export async function deleteEmailTemplate(req, res) {
@@ -433,7 +465,6 @@ const CAMPAIGN_SCHEMA_TABLES = [
   "email_suppressions",
   "email_campaign_daily_usage",
 ];
-const campaignSchemaWarnings = new Set();
 let workerTimer = null; let workerRunning = false;
 export async function isEmailCampaignSchemaReady(pool) {
   const [rows] = await pool.execute(
@@ -447,14 +478,8 @@ export async function recoverInterruptedCampaignSends(pool, campaignId, id) {
 }
 async function workerTenant(tenant, pool) {
   if (!(await isEmailCampaignSchemaReady(pool))) {
-    const tenantId = Number(tenant.id);
-    if (!campaignSchemaWarnings.has(tenantId)) {
-      console.warn("Email campaign migration required for tenant:", { tenantId, migrations: ["20270101_email_campaigns.sql", "20270101_email_campaign_attachments.sql"] });
-      campaignSchemaWarnings.add(tenantId);
-    }
     return;
   }
-  campaignSchemaWarnings.delete(Number(tenant.id));
   const [[connected]] = await pool.execute("SELECT business_id FROM business_email_connections WHERE connection_status='connected'");
   if (!connected) return;
   const [campaigns] = await pool.execute("SELECT * FROM email_campaigns WHERE status IN ('scheduled','sending') AND (status='sending' OR schedule_at IS NULL OR schedule_at<=UTC_TIMESTAMP()) ORDER BY COALESCE(schedule_at,created_at),id LIMIT 20");
