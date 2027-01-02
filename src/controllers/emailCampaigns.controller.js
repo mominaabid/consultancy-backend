@@ -3,7 +3,7 @@ import { listActiveTenants, getTenantPool } from "../config/tenantDatabase.js";
 import {
   campaignError, createCampaignTransport, decryptSmtpPassword, encryptSmtpPassword,
   campaignClickToken, classifyDeliveryFailure, isValidEmail, normalizeEmail,
-  parseAudienceSentence, renderCampaignHtml, sanitizeCampaignHtml, scheduleTimeToUtc,
+  buildBrandedEmailHtml, parseAudienceSentence, renderCampaignHtml, renderCampaignSubject, sanitizeCampaignHtml, scheduleTimeToUtc,
   verifyCampaignClickToken, verifyUnsubscribeToken,
 } from "../services/emailCampaigns.service.js";
 
@@ -322,9 +322,43 @@ export async function campaignReports(req, res) {
 
 export async function listEmailTemplates(req, res) {
   try {
-    const [rows] = await db(req).execute("SELECT id,name,subject,html_body,text_body,created_at,updated_at FROM email_templates WHERE business_id=? ORDER BY updated_at DESC", [businessId(req)]);
-    return res.json({ success: true, data: rows });
+    const [rows] = await db(req).execute("SELECT id,name,subject,html_body,text_body,fallback_values,branding,created_at,updated_at FROM email_templates WHERE business_id=? ORDER BY updated_at DESC", [businessId(req)]);
+    return res.json({ success: true, data: rows.map((row) => ({ ...row, fallback_values: parseJsonObject(row.fallback_values), branding: parseJsonObject(row.branding) })) });
   } catch (error) { return fail(res, error); }
+}
+
+function parseJsonObject(value) {
+  if (!value) return {};
+  if (typeof value === "object" && !Buffer.isBuffer(value)) return value;
+  try { const parsed = JSON.parse(String(value)); return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}; } catch { return {}; }
+}
+
+function cleanTemplateFallback(value) {
+  const input = parseJsonObject(value);
+  const logo = String(input.brand_logo || "");
+  return {
+    name: String(input.name == null ? "there" : input.name).slice(0, 160),
+    country: String(input.country || "").slice(0, 160),
+    course: String(input.course || "").slice(0, 180),
+    brand_name: String(input.brand_name || "").slice(0, 160),
+    brand_email: isValidEmail(input.brand_email) ? normalizeEmail(input.brand_email) : "",
+    brand_color: /^#[\da-f]{6}$/i.test(String(input.brand_color || "")) ? String(input.brand_color) : "#0068b5",
+    brand_logo: /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z\d+/]+=*$/i.test(logo) && logo.length <= 150000 ? logo : "",
+  };
+}
+
+function cleanTemplateBranding(value, fallbacks) {
+  const input = parseJsonObject(value);
+  const name = String(input.name || fallbacks.brand_name || "").slice(0, 160);
+  const email = input.email || fallbacks.brand_email;
+  const color = input.color || fallbacks.brand_color;
+  const logo = String(input.logo || fallbacks.brand_logo || "");
+  return {
+    name,
+    email: isValidEmail(email) ? normalizeEmail(email) : "",
+    color: /^#[\da-f]{6}$/i.test(String(color || "")) ? String(color) : "#0068b5",
+    logo: /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z\d+/]+=*$/i.test(logo) && logo.length <= 150000 ? logo : "",
+  };
 }
 
 export async function saveEmailTemplate(req, res) {
@@ -333,14 +367,16 @@ export async function saveEmailTemplate(req, res) {
     const subject = String(req.body?.subject || "").trim().slice(0,255);
     const html = sanitizeCampaignHtml(req.body?.html_body || "");
     const text = String(req.body?.text_body || "").slice(0,200_000);
+    const fallbackValues = cleanTemplateFallback(req.body?.fallback_values);
+    const branding = cleanTemplateBranding(req.body?.branding, fallbackValues);
     if (!name || !subject || !html) return res.status(400).json({ success:false,message:"Template name, subject, and content are required." });
     if (req.params.id) {
-      const [result] = await db(req).execute("UPDATE email_templates SET name=?,subject=?,html_body=?,text_body=? WHERE id=? AND business_id=?", [name,subject,html,text,req.params.id,businessId(req)]);
+      const [result] = await db(req).execute("UPDATE email_templates SET name=?,subject=?,html_body=?,text_body=?,fallback_values=?,branding=? WHERE id=? AND business_id=?", [name,subject,html,text,JSON.stringify(fallbackValues),JSON.stringify(branding),req.params.id,businessId(req)]);
       if (!result.affectedRows) return res.status(404).json({ success:false,message:"Template not found." });
-      return res.json({ success:true,data:{ id:Number(req.params.id),name,subject,html_body:html,text_body:text } });
+      return res.json({ success:true,data:{ id:Number(req.params.id),name,subject,html_body:html,text_body:text,fallback_values:fallbackValues,branding } });
     }
-    const [result] = await db(req).execute("INSERT INTO email_templates (business_id,name,subject,html_body,text_body,created_by) VALUES (?,?,?,?,?,?)", [businessId(req),name,subject,html,text,req.user.id]);
-    return res.status(201).json({ success:true,data:{ id:result.insertId,name,subject,html_body:html,text_body:text } });
+    const [result] = await db(req).execute("INSERT INTO email_templates (business_id,name,subject,html_body,text_body,fallback_values,branding,created_by) VALUES (?,?,?,?,?,?,?,?)", [businessId(req),name,subject,html,text,JSON.stringify(fallbackValues),JSON.stringify(branding),req.user.id]);
+    return res.status(201).json({ success:true,data:{ id:result.insertId,name,subject,html_body:html,text_body:text,fallback_values:fallbackValues,branding } });
   } catch (error) { return fail(res,error); }
 }
 
@@ -474,8 +510,9 @@ async function workerTenant(tenant, pool) {
         const followups = typeof campaign.followups === "string" ? JSON.parse(campaign.followups || "[]") : campaign.followups || [];
         const followup = recipient.step_no > 0 ? followups[Number(recipient.step_no) - 1] : null;
         const htmlTemplate = followup?.html_body || campaign.html_body;
-        const subject = followup?.subject || campaign.subject;
-        let html = renderCampaignHtml(htmlTemplate, values, typeof campaign.fallback_values === "string" ? JSON.parse(campaign.fallback_values || "{}") : campaign.fallback_values || {});
+        const fallbackValues = parseJsonObject(campaign.fallback_values);
+        const subject = renderCampaignSubject(followup?.subject || campaign.subject, values, fallbackValues);
+        let html = renderCampaignHtml(htmlTemplate, values, fallbackValues);
         if (campaign.campaign_type === "marketing") {
           const token = crypto.createHmac("sha256", process.env.JWT_SECRET || "").update(`${id}:${email}`).digest("hex");
           const origin = process.env.APP_PUBLIC_BASE_URL || "";
@@ -488,10 +525,17 @@ async function workerTenant(tenant, pool) {
             html += `<p style="font-size:12px"><a href="${base}/unsubscribe?tenant=${tenant.id}&amp;email=${encodeURIComponent(email)}&amp;token=${token}">Unsubscribe</a></p>`;
           }
         }
+        const branded = buildBrandedEmailHtml(html, {
+          name: fallbackValues.brand_name || connection.row.sender_name,
+          email: fallbackValues.brand_email || connection.row.sender_email,
+          color: fallbackValues.brand_color,
+          logo: fallbackValues.brand_logo,
+        }, { senderName: connection.row.sender_name, senderEmail: connection.row.sender_email });
+        const messageAttachments = [...mailAttachments, ...branded.attachments];
         let accepted = false;
         try {
           const origin = String(process.env.APP_PUBLIC_BASE_URL || "").replace(/\/$/, "");
-          await transport.sendMail({ from: { name: connection.row.sender_name, address: connection.row.sender_email }, to: email, subject, html, text: followup?.text_body || campaign.text_body || undefined, ...(mailAttachments.length ? { attachments: mailAttachments } : {}), ...(campaign.campaign_type === "marketing" ? { headers: { "List-Unsubscribe": `<${origin}/api/v1/campaigns/public/${id}/unsubscribe?tenant=${tenant.id}&email=${encodeURIComponent(email)}&token=${crypto.createHmac("sha256", process.env.JWT_SECRET || "").update(`${id}:${email}`).digest("hex")}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } } : {}) });
+          await transport.sendMail({ from: { name: connection.row.sender_name, address: connection.row.sender_email }, to: email, subject, html: branded.html, text: followup?.text_body || campaign.text_body || undefined, ...(messageAttachments.length ? { attachments: messageAttachments } : {}), ...(campaign.campaign_type === "marketing" ? { headers: { "List-Unsubscribe": `<${origin}/api/v1/campaigns/public/${id}/unsubscribe?tenant=${tenant.id}&email=${encodeURIComponent(email)}&token=${crypto.createHmac("sha256", process.env.JWT_SECRET || "").update(`${id}:${email}`).digest("hex")}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click" } } : {}) });
           accepted = true;
         } catch (error) {
           const disposition = classifyDeliveryFailure(error);
@@ -558,8 +602,16 @@ export async function sendCampaignTest(req, res) {
     const campaign = campaignPayload({ ...body, status: "draft" });
     const attachmentBytes = (req.files || []).reduce((total, file) => total + Number(file.size || file.buffer?.length || 0), 0);
     if (attachmentBytes > 25 * 1024 * 1024) return res.status(400).json({ success: false, message: "Campaign attachments must total 25 MB or less." });
+    const fallbackValues = parseJsonObject(campaign.fallback_values);
+    const branded = buildBrandedEmailHtml(renderCampaignHtml(campaign.html_body, { name: req.user.name, country: "Turkey", course: "Your course" }, fallbackValues), {
+      name: fallbackValues.brand_name || saved.row.sender_name,
+      email: fallbackValues.brand_email || saved.row.sender_email,
+      color: fallbackValues.brand_color,
+      logo: fallbackValues.brand_logo,
+    }, { senderName: saved.row.sender_name, senderEmail: saved.row.sender_email });
+    const attachments = [...(req.files || []).map((file) => ({ filename: safeAttachmentName(file.originalname), content: file.buffer, contentType: String(file.mimetype || "application/octet-stream").slice(0, 160), contentDisposition: "attachment" })), ...branded.attachments];
     const transport = await createCampaignTransport(saved.row, saved.password);
-    try { await transport.sendMail({ from: { name: saved.row.sender_name, address: saved.row.sender_email }, to: target, subject: campaign.subject || "Qubix campaign preview", html: renderCampaignHtml(campaign.html_body, { name: req.user.name, country: "Turkey", course: "Your course" }, campaign.fallback_values), ...((req.files || []).length ? { attachments: req.files.map((file) => ({ filename: safeAttachmentName(file.originalname), content: file.buffer, contentType: String(file.mimetype || "application/octet-stream").slice(0, 160), contentDisposition: "attachment" })) } : {}) }); }
+    try { await transport.sendMail({ from: { name: saved.row.sender_name, address: saved.row.sender_email }, to: target, subject: renderCampaignSubject(campaign.subject || "Qubix campaign preview", { name: req.user.name }, fallbackValues), html: branded.html, ...(attachments.length ? { attachments } : {}) }); }
     finally { transport.close(); }
     return res.json({ success: true, message: "Test email sent." });
   } catch (error) { return fail(res, error); }

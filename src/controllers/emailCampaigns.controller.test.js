@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyUnsubscribe, campaignAction, isEmailCampaignSchemaReady, previewCampaignAudience, recoverInterruptedCampaignSends, saveCampaign } from "./emailCampaigns.controller.js";
+import { applyUnsubscribe, campaignAction, isEmailCampaignSchemaReady, listEmailTemplates, previewCampaignAudience, recoverInterruptedCampaignSends, saveCampaign, saveEmailTemplate } from "./emailCampaigns.controller.js";
 import { buildUnsubscribeToken } from "../services/emailCampaigns.service.js";
 
 function response() {
@@ -215,4 +215,33 @@ test("signed unsubscribe writes a tenant-and-business scoped suppression and mar
   assert.match(calls[1].sql, /business_id=\? AND email=\?/);
   assert.equal(await applyUnsubscribe(pool, 43, "Person@example.test", token, "synthetic-secret"), false);
   assert.equal(calls.length, 2);
+});
+
+test("email templates save visual fallbacks and branding within the active business", async () => {
+  const calls = [];
+  const pool = { async execute(sql, params) { calls.push({ sql, params }); return [{ insertId: 19, affectedRows: 1 }]; } };
+  const res = response();
+  await saveEmailTemplate(request(pool, { business: 81, body: {
+    name: "Welcome", subject: "Hello {{name}}", html_body: '<p><span data-personal-detail="name" data-fallback="there">{{name}}</span></p>',
+    fallback_values: { name: "there", brand_name: "Educatia", brand_email: "contact@example.test", brand_color: "#123456" },
+    branding: { color: "#123456" },
+  } }), res);
+  assert.equal(res.statusCode, 201);
+  assert.match(calls[0].sql, /INSERT INTO email_templates/);
+  assert.equal(calls[0].params[0], 81);
+  assert.deepEqual(JSON.parse(calls[0].params[5]).name, "there");
+  assert.equal(JSON.parse(calls[0].params[6]).name, "Educatia");
+  assert.equal(res.body.data.branding.color, "#123456");
+});
+
+test("email template list decodes metadata while keeping the business predicate", async () => {
+  let query;
+  let params;
+  const pool = { async execute(sql, values) { query = sql; params = values; return [[{ id: 2, fallback_values: '{"name":"there"}', branding: '{"color":"#123456"}' }]]; } };
+  const res = response();
+  await listEmailTemplates(request(pool, { business: 81 }), res);
+  assert.match(query, /WHERE business_id=\?/);
+  assert.deepEqual(params, [81]);
+  assert.deepEqual(res.body.data[0].fallback_values, { name: "there" });
+  assert.deepEqual(res.body.data[0].branding, { color: "#123456" });
 });

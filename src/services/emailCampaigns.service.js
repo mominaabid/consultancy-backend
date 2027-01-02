@@ -56,15 +56,35 @@ export async function validateSmtpHost(host) {
 }
 
 export function sanitizeCampaignHtml(input = "") {
-  let html = String(input).slice(0, 200_000);
-  const allowedTags = new Set(["p", "br", "div", "span", "strong", "b", "em", "i", "u", "ul", "ol", "li", "a", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table", "thead", "tbody", "tr", "td", "th", "hr"]);
+  let html = String(input).slice(0, 1_800_000);
+  const allowedTags = new Set(["p", "br", "div", "span", "strong", "b", "em", "i", "u", "ul", "ol", "li", "a", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table", "thead", "tbody", "tr", "td", "th", "hr", "img"]);
   html = html.replace(/<!--[\s\S]*?-->/g, "");
   html = html.replace(/<(script|style|iframe|object|embed|form|svg|math)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
   html = html.replace(/<(script|style|iframe|object|embed|form|svg|math)\b[^>]*\/?\s*>/gi, "");
-  html = html.replace(/\s(?:on[a-z]+|srcdoc|style|formaction|srcset|xlink:href)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-  html = html.replace(/\s(?:href|src)\s*=\s*(["'])\s*(?!(?:https?:|mailto:|tel:))[^"']*\1/gi, "");
-  html = html.replace(/\s(?:href|src)\s*=\s*(?:javascript|data|vbscript):[^\s>]*/gi, "");
-  html = html.replace(/<\/?(?!p\b|br\b|div\b|span\b|strong\b|b\b|em\b|i\b|u\b|ul\b|ol\b|li\b|a\b|h[1-6]\b|blockquote\b|table\b|thead\b|tbody\b|tr\b|td\b|th\b|hr\b)[a-z][^>]*>/gi, "");
+  html = html.replace(/<\/?(?!p\b|br\b|div\b|span\b|strong\b|b\b|em\b|i\b|u\b|ul\b|ol\b|li\b|a\b|h[1-6]\b|blockquote\b|table\b|thead\b|tbody\b|tr\b|td\b|th\b|hr\b|img\b)[a-z][^>]*>/gi, "");
+  const escapeAttribute = (value) => String(value).replace(/&(?!(?:amp|lt|gt|quot|#\d+|#x[\da-f]+);)/gi, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const safeStyle = (raw) => {
+    const output = [];
+    for (const declaration of String(raw).split(";")) {
+      const separator = declaration.indexOf(":");
+      if (separator < 1) continue;
+      const key = declaration.slice(0, separator).trim().toLowerCase();
+      const value = declaration.slice(separator + 1).trim();
+      if (/url\s*\(|expression|javascript|behavior|position|@import/i.test(value)) continue;
+      if (["color", "background-color", "border-color"].includes(key) && /^(#[\da-f]{3,8}|(?:rgb|rgba)\([\d\s.,%]+\)|[a-z]{1,20})$/i.test(value)) output.push(`${key}:${value}`);
+      else if (key === "font-size" && /^(?:[8-9]|[1-6]\d|7[0-2])px$/i.test(value)) output.push(`${key}:${value}`);
+      else if (key === "text-align" && /^(left|center|right|justify)$/i.test(value)) output.push(`${key}:${value}`);
+      else if (key === "font-weight" && /^(normal|bold|[1-9]00)$/i.test(value)) output.push(`${key}:${value}`);
+      else if (key === "font-style" && /^(normal|italic)$/i.test(value)) output.push(`${key}:${value}`);
+      else if (key === "text-decoration" && /^(none|underline|line-through)$/i.test(value)) output.push(`${key}:${value}`);
+      else if (["padding", "padding-left", "padding-right", "padding-top", "padding-bottom", "border-radius"].includes(key) && /^(?:0|[0-9]{1,3}px)(?:\s+(?:0|[0-9]{1,3}px)){0,3}$/i.test(value)) output.push(`${key}:${value}`);
+      else if (key === "border" && /^(?:1|2)px solid (?:#[\da-f]{3,8}|[a-z]{1,20})$/i.test(value)) output.push(`${key}:${value}`);
+      else if (key === "display" && value.toLowerCase() === "inline-block") output.push(`${key}:inline-block`);
+      else if (key === "max-width" && value === "100%") output.push(`${key}:100%`);
+      else if (key === "height" && value === "auto") output.push(`${key}:auto`);
+    }
+    return output.join(";");
+  };
   return html.replace(/<([a-z][a-z0-9]*)([^>]*)>/gi, (tagText, rawName, rawAttributes) => {
     const name = rawName.toLowerCase();
     if (!allowedTags.has(name)) return "";
@@ -72,12 +92,63 @@ export function sanitizeCampaignHtml(input = "") {
     for (const match of rawAttributes.matchAll(/([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
       const attribute = match[1].toLowerCase();
       const value = match[2] ?? match[3] ?? match[4] ?? "";
-      if (["alt", "title"].includes(attribute)) safe.push(`${attribute}="${value.replace(/"/g, "&quot;")}"`);
-      else if ((attribute === "href" && name === "a" && /^(https?:|mailto:|tel:)/i.test(value)) || (attribute === "src" && ["img"].includes(name) && /^https:\/\//i.test(value))) safe.push(`${attribute}="${value.replace(/"/g, "&quot;")}"`);
+      if (["alt", "title"].includes(attribute)) safe.push(`${attribute}="${escapeAttribute(value)}"`);
+      else if (attribute === "href" && name === "a" && /^(https?:\/\/|mailto:|tel:)/i.test(value)) safe.push(`${attribute}="${escapeAttribute(value)}"`);
+      else if (attribute === "src" && name === "img" && (/^https:\/\//i.test(value) || /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z\d+/]+=*$/i.test(value) && value.length <= 1_500_000)) safe.push(`${attribute}="${escapeAttribute(value)}"`);
       else if (["width", "height"].includes(attribute) && /^\d{1,4}$/.test(value)) safe.push(`${attribute}="${value}"`);
+      else if (attribute === "style") { const style = safeStyle(value); if (style) safe.push(`style="${escapeAttribute(style)}"`); }
+      else if (attribute === "data-personal-detail" && name === "span" && /^(name|country|course)$/.test(value)) safe.push(`${attribute}="${value}"`);
+      else if (attribute === "data-fallback" && name === "span" && value.length <= 160) safe.push(`${attribute}="${escapeAttribute(value)}"`);
+      else if (attribute === "class" && name === "span" && /^personal-detail-chip$/.test(value)) safe.push(`class="${value}"`);
     }
     return `<${name}${safe.length ? ` ${safe.join(" ")}` : ""}>`;
   });
+}
+
+const htmlEscape = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
+const safeBrandColor = (value) => /^#[\da-f]{6}$/i.test(String(value || "")) ? String(value) : "#0068b5";
+
+function inlineDataImages(html, attachments, prefix) {
+  return html.replace(/<img\b([^>]*?)src="(data:image\/(?:png|jpeg|gif|webp);base64,[a-z\d+/]+=*)"([^>]*)>/gi, (match, before, data, after) => {
+    const [, mime, encoded] = data.match(/^data:(image\/(?:png|jpeg|gif|webp));base64,([a-z\d+/]+=*)$/i) || [];
+    if (!mime || !encoded) return "";
+    const content = Buffer.from(encoded, "base64");
+    if (content.length > 1_048_576) return "";
+    const cid = `${prefix}-${attachments.length + 1}@qubix`;
+    attachments.push({ filename: `${prefix}-${attachments.length + 1}.${mime.split("/")[1]}`, content, contentType: mime, contentDisposition: "inline", cid });
+    return `<img${before}src="cid:${cid}"${after}>`;
+  });
+}
+
+export function buildBrandedEmailHtml(template, branding = {}, { senderName = "", senderEmail = "", unsubscribeUrl = "" } = {}) {
+  const attachments = [];
+  let body = sanitizeCampaignHtml(template);
+  body = inlineDataImages(body, attachments, "campaign-image");
+  const companyName = String(branding.name || senderName || "").slice(0, 160);
+  const contactEmail = normalizeEmail(branding.email || senderEmail);
+  const color = safeBrandColor(branding.color);
+  let logo = "";
+  const logoValue = String(branding.logo || "");
+  if (/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z\d+/]+=*$/i.test(logoValue) && logoValue.length <= 150_000) {
+    const [, mime, encoded] = logoValue.match(/^data:(image\/(?:png|jpeg|gif|webp));base64,([a-z\d+/]+=*)$/i) || [];
+    if (mime && encoded) {
+      const content = Buffer.from(encoded, "base64");
+      if (content.length <= 100_000) {
+        const cid = "campaign-logo@qubix";
+        attachments.push({ filename: `company-logo.${mime.split("/")[1]}`, content, contentType: mime, contentDisposition: "inline", cid });
+        logo = `<img src="cid:${cid}" alt="${htmlEscape(companyName)}" style="display:block;max-width:160px;height:auto;border:0">`;
+      }
+    }
+  }
+  if (!logo && /^https:\/\//i.test(logoValue)) logo = `<img src="${htmlEscape(logoValue)}" alt="${htmlEscape(companyName)}" style="display:block;max-width:160px;height:auto;border:0">`;
+  const footerLink = /^https:\/\//i.test(String(unsubscribeUrl || "")) ? `<br><a href="${htmlEscape(unsubscribeUrl)}" style="color:#667085;text-decoration:underline">Unsubscribe</a>` : "";
+  const footerParts = [contactEmail ? `<a href="mailto:${htmlEscape(contactEmail)}" style="color:#667085;text-decoration:underline">${htmlEscape(contactEmail)}</a>` : "", footerLink].filter(Boolean);
+  const header = logo || companyName ? `<tr><td style="padding:24px 28px;background:${color};color:#ffffff;font-family:Arial,sans-serif">${logo}${!logo ? `<strong style="font-size:18px">${htmlEscape(companyName)}</strong>` : ""}</td></tr>` : "";
+  const footer = footerParts.length ? `<tr><td style="padding:20px 28px;border-top:1px solid #e5e7eb;color:#667085;font-family:Arial,sans-serif;font-size:12px;line-height:1.5">${footerParts.join(" · ")}</td></tr>` : "";
+  return {
+    html: `<!doctype html><html><body style="margin:0;padding:0;background:#f3f6f9"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#f3f6f9"><tr><td align="center" style="padding:24px 12px"><table role="presentation" width="600" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:600px;background:#ffffff;border:1px solid #e5e7eb;border-radius:8px">${header}<tr><td style="padding:28px;font-family:Arial,sans-serif;font-size:16px;line-height:1.6;color:#1f2937">${body}</td></tr>${footer}</table></td></tr></table></body></html>`,
+    attachments,
+  };
 }
 
 export function normalizeEmail(email) { return String(email || "").trim().toLowerCase(); }
@@ -151,8 +222,16 @@ export async function createCampaignTransport(settings, password, { allowLocalho
 }
 
 export function renderCampaignHtml(template, values, fallbackValues = {}) {
-  const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-  return sanitizeCampaignHtml(String(template || "").replace(/\{\{\s*(name|country|course)\s*\}\}/gi, (_all, key) => escape(values?.[key.toLowerCase()] || fallbackValues?.[key.toLowerCase()] || "")));
+  const escape = htmlEscape;
+  const data = String(template || "").replace(/<span\b([^>]*)data-personal-detail="(name|country|course)"([^>]*)>([\s\S]*?)<\/span>/gi, (_all, before, key, after, visible) => {
+    const fallback = (before + after).match(/data-fallback="([^"]*)"/i)?.[1] || "";
+    return escape(values?.[key.toLowerCase()] || fallbackValues?.[key.toLowerCase()] || fallback || "");
+  });
+  return sanitizeCampaignHtml(data.replace(/\{\{\s*(name|country|course)\s*\}\}/gi, (_all, key) => escape(values?.[key.toLowerCase()] || fallbackValues?.[key.toLowerCase()] || "")));
+}
+
+export function renderCampaignSubject(template, values = {}, fallbackValues = {}) {
+  return String(template || "").replace(/\{\{\s*(name|country|course)\s*\}\}/gi, (_all, key) => String(values?.[key.toLowerCase()] || fallbackValues?.[key.toLowerCase()] || "").replace(/[\r\n]+/g, " ").trim());
 }
 
 export function parseAudienceSentence(sentence, knownValues = {}) {

@@ -69,6 +69,7 @@ app.use(
 
 app.use(express.urlencoded({ extended: false, limit: "10kb" }));
 app.use(express.json({
+  limit: "3mb",
   verify: (req, _res, buffer) => {
     if (["/api/v1/integrations/meta/webhook", "/api/v1/integrations/whatsapp/webhook", "/api/v1/integrations/social/webhook"]
       .some((path) => String(req.originalUrl || "").startsWith(path))) {

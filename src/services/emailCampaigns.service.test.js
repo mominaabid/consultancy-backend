@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { createHmac } from "node:crypto";
 import {
-  createCampaignTransport, decryptSmtpPassword, encryptSmtpPassword,
-  campaignError, classifyDeliveryFailure, parseAudienceSentence, renderCampaignHtml,
+  buildBrandedEmailHtml, createCampaignTransport, decryptSmtpPassword, encryptSmtpPassword,
+  campaignError, classifyDeliveryFailure, parseAudienceSentence, renderCampaignHtml, renderCampaignSubject,
   sanitizeCampaignHtml, scheduleTimeToUtc, validateSmtpHost, verifyCampaignClickToken,
   verifyUnsubscribeToken,
 } from "./emailCampaigns.service.js";
@@ -45,6 +45,27 @@ test("campaign HTML sanitizer removes scripts, event handlers, and unsafe URLs",
   assert.match(result, /<strong>\{\{name\}\}<\/strong>/);
 });
 
+test("visual email HTML retains safe formatting and personal-detail chips while removing unsafe CSS", () => {
+  const result = sanitizeCampaignHtml('<p style="font-size:18px;color:#123456;text-align:center;position:fixed;background:url(https://bad.invalid)"><span data-personal-detail="country" data-fallback="your preferred country" class="personal-detail-chip">Country</span><img src="data:image/png;base64,aGVsbG8=" alt="A" style="max-width:100%;height:auto" onerror="bad()"></p>');
+  assert.match(result, /font-size:18px;color:#123456;text-align:center/);
+  assert.match(result, /data-personal-detail="country"/);
+  assert.match(result, /data-fallback="your preferred country"/);
+  assert.match(result, /<img src="data:image\/png;base64,aGVsbG8="/);
+  assert.doesNotMatch(result, /position:fixed|background:url|onerror=/);
+  assert.doesNotMatch(sanitizeCampaignHtml('<img src="data:text/html;base64,PHNjcmlwdD4=" alt="x">'), /data:text/);
+});
+
+test("branded email output uses inline table styles and converts uploaded images to CID attachments", () => {
+  const result = buildBrandedEmailHtml('<p>Hello <strong>student</strong></p><img src="data:image/png;base64,aGVsbG8=" alt="campus">', { name: "Educatia", email: "hello@example.test", color: "#123456" }, { senderName: "Sender", senderEmail: "sender@example.test", unsubscribeUrl: "https://example.test/unsubscribe" });
+  assert.match(result.html, /<table role="presentation"/);
+  assert.match(result.html, /background:#123456/);
+  assert.match(result.html, /mailto:hello@example.test/);
+  assert.match(result.html, /https:\/\/example\.test\/unsubscribe/);
+  assert.match(result.html, /src="cid:campaign-image-1@qubix"/);
+  assert.equal(result.attachments.length, 1);
+  assert.equal(result.attachments[0].contentDisposition, "inline");
+});
+
 test("schedule wall time is converted with the selected timezone", () => {
   assert.equal(scheduleTimeToUtc("2099-04-01T12:00", "Asia/Karachi"), "2099-04-01 07:00:00");
   assert.equal(scheduleTimeToUtc("2099-04-01T12:00", "America/New_York"), "2099-04-01 16:00:00");
@@ -53,6 +74,8 @@ test("schedule wall time is converted with the selected timezone", () => {
 
 test("personalization escapes values and uses explicit fallbacks", () => {
   assert.equal(renderCampaignHtml("<p>{{name}} · {{country}} · {{course}}</p>", { name: "<A>", country: "", course: "Math" }, { country: "Turkey" }), "<p>&lt;A&gt; · Turkey · Math</p>");
+  assert.equal(renderCampaignHtml('<p><span class="personal-detail-chip" data-personal-detail="country" data-fallback="your preferred country">{{country}}</span></p>', { country: "" }, {}), "<p>your preferred country</p>");
+  assert.equal(renderCampaignSubject("Hello {{name}} in {{country}}", { name: "Amina", country: "" }, { country: "Canada" }), "Hello Amina in Canada");
 });
 
 test("sentence matcher only resolves known business values and reports ignored terms", () => {

@@ -10,9 +10,28 @@ import {
 } from "../controllers/emailCampaigns.controller.js";
 
 const router = Router();
+const attachmentTypes = new Map([
+  [".pdf", new Set(["application/pdf"])],
+  [".doc", new Set(["application/msword", "application/octet-stream"])],
+  [".docx", new Set(["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/octet-stream"])],
+  [".xls", new Set(["application/vnd.ms-excel", "application/octet-stream"])],
+  [".xlsx", new Set(["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream"])],
+  [".csv", new Set(["text/csv", "application/csv", "application/vnd.ms-excel", "application/octet-stream"])],
+  [".png", new Set(["image/png"])],
+  [".jpg", new Set(["image/jpeg"])],
+  [".jpeg", new Set(["image/jpeg"])],
+  [".gif", new Set(["image/gif"])],
+  [".webp", new Set(["image/webp"])],
+]);
 const campaignUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024, files: 10, fields: 1, fieldSize: 2 * 1024 * 1024 },
+  fileFilter: (req, file, callback) => {
+    const extension = String(file.originalname || "").toLowerCase().match(/\.[^.]+$/)?.[0] || "";
+    const allowedMimes = attachmentTypes.get(extension);
+    if (!allowedMimes || !allowedMimes.has(String(file.mimetype || "").toLowerCase())) return callback(new Error("Use PDF, DOC/DOCX, XLS/XLSX, CSV, PNG, JPG, GIF, or WebP attachments."));
+    return callback(null, true);
+  },
 });
 const parseCampaignUpload = (req, res, next) => campaignUpload.array("attachments", 10)(req, res, (error) => {
   if (!error) {
