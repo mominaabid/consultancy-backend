@@ -55,6 +55,13 @@ test("visual email HTML retains safe formatting and personal-detail chips while 
   assert.doesNotMatch(sanitizeCampaignHtml('<img src="data:text/html;base64,PHNjcmlwdD4=" alt="x">'), /data:text/);
 });
 
+test("HTML size limit removes a partial inline image tag instead of exposing its source as text", () => {
+  const oversized = `<p>Keep this message</p><img class="email-editor-image" src="data:image/png;base64,${"A".repeat(1_900_000)}">`;
+  const result = sanitizeCampaignHtml(oversized);
+  assert.match(result, /Keep this message/);
+  assert.doesNotMatch(result, /<img|email-editor-image|data:image\/png;base64/);
+});
+
 test("branded email output uses inline table styles and converts uploaded images to CID attachments", () => {
   const result = buildBrandedEmailHtml('<p>Hello <strong>student</strong></p><img src="data:image/png;base64,aGVsbG8=" alt="campus">', { name: "Educatia", email: "hello@example.test", color: "#123456" }, { senderName: "Sender", senderEmail: "sender@example.test", unsubscribeUrl: "https://example.test/unsubscribe" });
   assert.match(result.html, /<table role="presentation"/);

@@ -56,7 +56,15 @@ export async function validateSmtpHost(host) {
 }
 
 export function sanitizeCampaignHtml(input = "") {
-  let html = String(input).slice(0, 1_800_000);
+  const maxHtmlLength = 1_800_000;
+  let html = String(input);
+  if (html.length > maxHtmlLength) {
+    html = html.slice(0, maxHtmlLength);
+    // Never leave a partially truncated tag in the body. Long inline image
+    // data URLs can otherwise be emitted as visible HTML text by mail clients.
+    const lastOpenTag = html.lastIndexOf("<");
+    if (lastOpenTag > html.lastIndexOf(">")) html = html.slice(0, lastOpenTag);
+  }
   const allowedTags = new Set(["p", "br", "div", "span", "strong", "b", "em", "i", "u", "ul", "ol", "li", "a", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "table", "thead", "tbody", "tr", "td", "th", "hr", "img"]);
   html = html.replace(/<!--[\s\S]*?-->/g, "");
   html = html.replace(/<(script|style|iframe|object|embed|form|svg|math)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "");
