@@ -48,6 +48,15 @@ const paymentsDir = path.join(UPLOADS_DIR, "payments");
 });
 
 const app = express();
+// Production traffic is served through one reverse proxy (Nginx). Trusting
+// exactly that hop lets Express use its forwarded client IP for rate limiting.
+// Keep this at 0 for local development, and override it if production uses a
+// different number of trusted proxy hops.
+const defaultProxyHops = process.env.NODE_ENV === "production" ? "1" : "0";
+const configuredProxyHops = Number.parseInt(process.env.TRUST_PROXY_HOPS ?? defaultProxyHops, 10);
+app.set("trust proxy", Number.isInteger(configuredProxyHops) && configuredProxyHops >= 0
+  ? configuredProxyHops
+  : Number.parseInt(defaultProxyHops, 10));
 const server = http.createServer(app);
 staffSocketManager.init(server);
 
