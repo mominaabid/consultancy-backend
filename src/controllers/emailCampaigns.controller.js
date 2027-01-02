@@ -56,9 +56,13 @@ export async function testAndSaveEmailConnection(req, res) {
     const transport = await createCampaignTransport(fields, fields.password);
     try {
       await transport.verify();
-      const target = normalizeEmail(req.body.test_recipient || req.user.email);
+      const target = normalizeEmail(req.body.test_recipient || fields.sender_email);
       if (!isValidEmail(target)) return res.status(400).json({ success: false, message: "Enter a valid test recipient email." });
-      await transport.sendMail({ from: { name: fields.sender_name, address: fields.sender_email }, to: target, subject: "Qubix email connection test", text: "Your Qubix email connection is working." });
+      const delivery = await transport.sendMail({ from: { name: fields.sender_name, address: fields.sender_email }, to: target, subject: "Qubix email connection test", text: "Your Qubix email connection is working." });
+      const accepted = (delivery.accepted || []).map((recipient) => normalizeEmail(typeof recipient === "string" ? recipient : recipient?.address));
+      if (!accepted.includes(target)) {
+        throw Object.assign(new Error("The SMTP server did not accept the test email recipient."), { code: "smtp_send_failed" });
+      }
     } finally { transport.close(); }
     await db(req).execute(
       `INSERT INTO business_email_connections (business_id,sender_name,sender_email,provider,smtp_host,smtp_port,smtp_tls,password_ciphertext,daily_limit,connection_status,created_by)
@@ -66,7 +70,7 @@ export async function testAndSaveEmailConnection(req, res) {
        ON DUPLICATE KEY UPDATE sender_name=VALUES(sender_name),sender_email=VALUES(sender_email),provider=VALUES(provider),smtp_host=VALUES(smtp_host),smtp_port=VALUES(smtp_port),smtp_tls=VALUES(smtp_tls),password_ciphertext=VALUES(password_ciphertext),daily_limit=VALUES(daily_limit),connection_status='connected',last_error_code=NULL,created_by=VALUES(created_by)`,
       [id, fields.sender_name, fields.sender_email, fields.provider, fields.smtp_host, fields.smtp_port, fields.smtp_tls, encrypted, fields.daily_limit, req.user.id],
     );
-    return res.json({ success: true, message: "Test email sent and email connection saved.", data: await getConnection(db(req), id) });
+    return res.json({ success: true, message: `Test email accepted by the SMTP server for ${normalizeEmail(req.body.test_recipient || fields.sender_email)}. Check that mailbox's inbox and spam folder. Email connection saved.`, data: await getConnection(db(req), id) });
   } catch (error) { return fail(res, error); }
 }
 
